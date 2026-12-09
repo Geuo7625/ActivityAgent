@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
+  <title>Activity Agent 设置</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+      font-size: 13px;
+      color: #ededed;
+      --text: #ededed;
+      --muted: #a3a3a3;
+      --subtle: #777;
+      --line: rgba(255,255,255,.16);
+      --line-soft: rgba(255,255,255,.09);
+      --hover: rgba(255,255,255,.08);
+      --selected: rgba(255,255,255,.11);
+      --focus: rgba(255,255,255,.62);
+      --danger: #c9c9c9;
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      color: #222;
+      --text: #222;
+      --muted: #6f6f6f;
+      --subtle: #8d8d8d;
+      --line: rgba(0,0,0,.17);
+      --line-soft: rgba(0,0,0,.09);
+      --hover: rgba(0,0,0,.045);
+      --selected: rgba(0,0,0,.07);
+      --focus: rgba(0,0,0,.52);
+      --danger: #555;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
+    body { color: var(--text); user-select: none; }
+    button, input, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+
+    #app { height: 100%; display: grid; grid-template-rows: minmax(0,1fr) 58px; }
+
+    .layout { min-height: 0; display: grid; grid-template-columns: 196px minmax(0,1fr); }
+    .sidebar { padding: 24px 12px; border-right: 1px solid var(--line-soft); }
+    .nav-label { padding: 0 12px 10px; color: var(--subtle); font-size: 10px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; }
+    .nav { display: grid; gap: 3px; }
+    .nav-item { position: relative; width: 100%; min-height: 38px; display: flex; align-items: center; gap: 11px; padding: 0 12px; text-align: left; border: 0; border-radius: 7px; background: transparent; color: var(--muted); }
+    .nav-item:hover { background: var(--hover); color: var(--text); }
+    .nav-item.active { color: var(--text); background: var(--selected); }
+    .nav-item.active::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 2px; border-radius: 2px; background: var(--text); }
+    .nav-item svg { width: 16px; height: 16px; opacity: .76; }
+
+    main { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0,1fr); padding: 30px 38px 22px; }
+    .page-heading { padding-bottom: 22px; }
+    h1 { margin: 0; font-size: 22px; line-height: 1.3; font-weight: 600; letter-spacing: -.025em; }
+    .description { margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+    .page-body { min-height: 0; overflow: auto; scrollbar-color: var(--line) transparent; scrollbar-width: thin; }
+    .page-body::-webkit-scrollbar { width: 8px; height: 8px; }
+    .page-body::-webkit-scrollbar-thumb { background: var(--line); border-radius: 8px; }
+    .toolbar { min-height: 42px; display: flex; align-items: center; gap: 9px; margin-bottom: 12px; }
+    .toolbar-spacer { flex: 1; }
+    .hint { color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .small-label { color: var(--muted); font-size: 11px; }
+
+    .button { min-height: 32px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 0 12px; border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--text); transition: background .12s ease, border-color .12s ease; }
+    .button:hover { background: var(--hover); border-color: var(--focus); }
+    .button:active { background: var(--selected); }
+    .button.subtle { border-color: transparent; color: var(--muted); }
+    .button.subtle:hover { border-color: var(--line-soft); color: var(--text); }
+    .button.danger { color: var(--danger); }
+    .button svg { width: 14px; height: 14px; }
+
+    .field { min-height: 32px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; outline: none; background: transparent; color: var(--text); }
+    .field:focus { border-color: var(--focus); }
+    .field::placeholder { color: var(--subtle); }
+    .field[readonly] { color: var(--muted); }
+    input[type="checkbox"] { width: 15px; height: 15px; margin: 0 8px 0 0; accent-color: var(--text); vertical-align: middle; }
+    .check-row { display: flex; align-items: center; min-height: 38px; }
+
+    .table-wrap { width: 100%; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    th { height: 38px; padding: 0 9px; text-align: left; color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: .04em; border-bottom: 1px solid var(--line); }
+    td { padding: 5px 6px; border-bottom: 1px solid var(--line-soft); }
+    tbody tr:hover { background: var(--hover); }
+    .cell-input { width: 100%; min-width: 60px; height: 30px; padding: 0 5px; border: 1px solid transparent; border-radius: 5px; outline: none; background: transparent; color: var(--text); }
+    .cell-input:hover { border-color: var(--line-soft); }
+    .cell-input:focus { border-color: var(--focus); background: transparent; }
+    .row-select { width: 32px; text-align: center; }
+    .row-select input { margin: 0; }
+    .empty { padding: 38px 12px; color: var(--muted); text-align: center; }
+
+    .list-editor { max-width: 740px; }
+    .list-add { display: flex; gap: 8px; margin: 8px 0 18px; }
+    .list-add .field { flex: 1; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip { display: inline-flex; align-items: center; gap: 8px; min-height: 30px; padding: 2px 6px 2px 11px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); }
+    .chip-remove { width: 20px; height: 20px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); }
+    .chip-remove:hover { background: var(--hover); color: var(--text); }
+
+    .settings-list { max-width: 690px; }
+    .setting-row { display: grid; grid-template-columns: minmax(180px, 220px) minmax(0,1fr); gap: 18px; align-items: start; padding: 15px 0; border-bottom: 1px solid var(--line-soft); }
+    .setting-name { padding-top: 7px; color: var(--muted); font-size: 12px; }
+    .setting-value { display: grid; gap: 7px; }
+    .setting-value .field { max-width: 420px; }
+
+    .usage-layout { display: grid; grid-template-columns: minmax(0,1fr) minmax(220px,.72fr); gap: 32px; }
+    .custom-range { display: none; align-items: center; gap: 7px; }
+    .custom-range.visible { display: flex; }
+    .range-picker { position: relative; }
+    .picker-trigger { min-width: 128px; justify-content: space-between; }
+    .picker-menu { position: absolute; z-index: 5; top: calc(100% + 5px); left: 0; display: none; min-width: 160px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; }
+    .picker-menu.open { display: grid; }
+    .picker-option { min-height: 32px; padding: 0 9px; border: 0; border-radius: 5px; background: transparent; color: var(--text); text-align: left; }
+    .picker-option:hover, .picker-option.active { background: var(--hover); }
+    .chart { display: grid; align-content: start; gap: 12px; padding-top: 6px; }
+    .bar-row { display: grid; grid-template-columns: minmax(70px,1fr) minmax(70px,2fr) 62px; align-items: center; gap: 10px; color: var(--muted); font-size: 11px; }
+    .bar-track { height: 5px; overflow: hidden; border-radius: 5px; background: var(--line-soft); }
+    .bar-fill { height: 100%; border-radius: inherit; background: var(--text); opacity: .72; }
+    .bar-value { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+    .numeric { font-variant-numeric: tabular-nums; }
+    .log-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 28px; border-top: 1px solid var(--line-soft); }
+    .footer-note { margin-right: auto; color: var(--muted); font-size: 11px; }
+    .toast { position: fixed; left: 50%; bottom: 74px; transform: translate(-50%, 8px); padding: 9px 13px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); opacity: 0; pointer-events: none; transition: opacity .16s ease, transform .16s ease; }
+    .toast.visible { opacity: 1; transform: translate(-50%,0); }
+    .dialog-backdrop { position: fixed; inset: 0; display: none; place-items: center; }
+    .dialog-backdrop.open { display: grid; }
+    .dialog { width: min(360px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--line); border-radius: 10px; }
+    .dialog h2 { margin: 0 0 8px; font-size: 15px; }
+    .dialog p { margin: 0 0 18px; color: var(--muted); line-height: 1.6; }
+    .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    @media (max-width: 760px) {
+      .layout { grid-template-columns: 54px minmax(0,1fr); }
+      .sidebar { padding: 16px 6px; }
+      .nav-label, .nav-text { display: none; }
+      .nav-item { justify-content: center; padding: 0; }
+      .nav-item.active::before { left: 1px; }
+      main { padding: 22px 18px 16px; }
+      .usage-layout { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="nav-label">设置</div>
+        <nav class="nav" id="navigation"></nav>
+      </aside>
+      <main>
+        <div class="page-heading"><h1 id="page-title"></h1><p class="description" id="page-description"></p></div>
+        <section class="page-body" id="page-body"></section>
+      </main>
+    </div>
+    <footer>
+      <span class="footer-note" id="footer-note"></span>
+      <button class="button subtle" id="cancel">取消</button>
+      <button class="button" id="save">保存更改</button>
+    </footer>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <div class="dialog-backdrop" id="clear-dialog" role="presentation">
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="clear-title">
+      <h2 id="clear-title">清空本机记录？</h2>
+      <p>应用使用统计和最近记录将被清除。此操作无法撤销。</p>
+      <div class="dialog-actions">
+        <button class="button subtle" id="clear-cancel">取消</button>
+        <button class="button danger" id="clear-confirm">清空记录</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const bridge = window.chrome.webview;
+      const pages = [
+        { id: "mappings", title: "名称映射", description: "为进程设置易识别的名称和分类。窗口标题关键词可区分同一进程的不同应用。", icon: "M3 4h10M3 8h7M3 12h10M13 8l2 2-2 2" },
+        { id: "processes", title: "排除进程", description: "这些进程不会更新当前活动应用。填写进程名即可，无需添加 .exe。", icon: "M5 3h6l3 3v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z M7 8h5M7 11h5" },
+        { id: "classes", title: "排除窗口类", description: "这些窗口类不会被记录。一般不需要修改 Windows 默认项。", icon: "M3 4h10v9H3zM6 7h4M6 10h2" },
+        { id: "network", title: "监听与 Token", description: "管理本机服务的网络访问范围和连接校验。", icon: "M8 2v3M8 11v3M2 8h3M11 8h3M5 5l2 2M9 9l2 2M11 5 9 7M7 9l-2 2" },
+        { id: "usage", title: "应用统计", description: "按时间范围查看使用频次与应用时长。", icon: "M3 13V8M8 13V3M13 13V6" },
+        { id: "logs", title: "最近记录", description: "查看本机保存的应用切换与运行事件。", icon: "M4 3h8v11H4zM6 6h4M6 9h4M6 12h2" }
+      ];
+      const nav = document.getElementById("navigation");
+      const body = document.getElementById("page-body");
+      const title = document.getElementById("page-title");
+      const description = document.getElementById("page-description");
+      const toast = document.getElementById("toast");
+      let state = null;
+      let activePage = "mappings";
+      let toastTimer = 0;
+      let usageRows = [];
+      let sortBy = "count";
+      let descending = true;
+
+      const send = (type, extra = {}) => bridge.postMessage({ type, ...extra });
+      const element = (tag, className, text) => {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text;
+        return node;
+      };
+      const icon = (path) => {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", "0 0 16 16");
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", "1.25");
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        shape.setAttribute("d", path);
+        svg.append(shape);
+        return svg;
+      };
+      const button = (text, className = "button", action) => {
+        const node = element("button", className, text);
+        node.type = "button";
+        if (action) node.addEventListener("click", action);
+        return node;
+      };
+      const showToast = (message) => {
+        toast.textContent = message;
+        toast.classList.add("visible");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toast.classList.remove("visible"), 2600);
+      };
+
+      for (const page of pages) {
+        const item = button("", "nav-item");
+        item.dataset.page = page.id;
+        item.append(icon(page.icon), element("span", "nav-text", page.title));
+        item.addEventListener("click", () => selectPage(page.id));
+        nav.append(item);
+      }
+
+      function selectPage(id) {
+        syncCurrentPage();
+        activePage = id;
+        for (const item of nav.children) item.classList.toggle("active", item.dataset.page === id);
+        const page = pages.find((candidate) => candidate.id === id);
+        title.textContent = page.title;
+        description.textContent = page.description;
+        body.replaceChildren();
+        if (id === "mappings") renderMappings();
+        else if (id === "processes") renderStringList("excludedProcesses");
+        else if (id === "classes") renderStringList("excludedWindowClasses");
+        else if (id === "network") renderNetwork();
+        else if (id === "usage") renderUsage();
+        else if (id === "logs") renderLogs();
+      }
+
+      function renderMappings() {
+        const toolbar = element("div", "toolbar");
+        const add = button("+  添加映射");
+        add.addEventListener("click", () => {
+          syncCurrentPage();
+          state.settings.nameMappings.push({ processName: "", windowTitleContains: "", appId: "", displayName: "", category: "" });
+          body.replaceChildren();
+          renderMappings();
+        });
+        const remove = button("删除所选", "button subtle");
+        remove.addEventListener("click", () => {
+          syncCurrentPage();
+          const selected = new Set([...body.querySelectorAll("tbody input[type=checkbox]:checked")].map((check) => Number(check.dataset.row)));
+          state.settings.nameMappings = state.settings.nameMappings.filter((_, index) => !selected.has(index));
+          body.replaceChildren();
+          renderMappings();
+        });
+        toolbar.append(add, remove, element("span", "toolbar-spacer"),
+          element("span", "hint", "进程名和显示名称为必填项"));
+        body.append(toolbar);
+
+        const wrap = element("div", "table-wrap");
+        const table = element("table");
+        const head = element("thead");
+        const header = element("tr");
+        for (const [label, width] of [["", "34px"], ["进程名", "19%"], ["窗口标题关键词", "23%"], ["应用 ID", "17%"], ["显示名称", "20%"], ["分类", "16%"]]) {
+          const th = element("th", "", label);
+          th.style.width = width;
+          header.append(th);
+        }
+        head.append(header);
+        const rows = element("tbody");
+        const columns = [
+          ["processName", "例如 code"],
+          ["windowTitleContains", "可选"],
+          ["appId", "可选"],
+          ["displayName", "显示名称"],
+          ["category", "分类"]
+        ];
+        state.settings.nameMappings.forEach((mapping, index) => {
+          const row = element("tr");
+          const selectCell = element("td", "row-select");
+          const check = document.createElement("input");
+          check.type = "checkbox";
+          check.dataset.row = String(index);
+          selectCell.append(check);
+          row.append(selectCell);
+          for (const [key, placeholder] of columns) {
+            const cell = element("td");
+            const input = element("input", "cell-input");
+            input.dataset.key = key;
+            input.dataset.row = String(index);
+            input.placeholder = placeholder;
+            input.value = mapping[key] || "";
+            input.autocomplete = "off";
+            cell.append(input);
+            row.append(cell);
+          }
+          rows.append(row);
+        });
+        if (!state.settings.nameMappings.length) {
+          const empty = element("tr");
+          const cell = element("td", "empty", "暂无映射规则，点击“添加映射”开始");
+          cell.colSpan = 6;
+          empty.append(cell);
+          rows.append(empty);
+        }
+        table.append(head, rows);
+        wrap.append(table);
+        body.append(wrap);
+      }
+
+      function renderStringList(key) {
+        const section = element("div", "list-editor");
+        const add = element("div", "list-add");
+        const input = element("input", "field");
+        input.placeholder = key === "excludedProcesses" ? "输入进程名，例如 javaw" : "输入窗口类名";
+        input.autocomplete = "off";
+        const addItem = button("添加");
+        const chips = element("div", "chips");
+        const draw = () => {
+          chips.replaceChildren();
+          state.settings[key].forEach((value, index) => {
+            const chip = element("span", "chip");
+            chip.append(element("span", "", value));
+            const remove = button("×", "chip-remove");
+            remove.setAttribute("aria-label", `删除 ${value}`);
+            remove.addEventListener("click", () => {
+              state.settings[key].splice(index, 1);
+              draw();
+            });
+            chip.append(remove);
+            chips.append(chip);
+          });
+          if (!state.settings[key].length) chips.append(element("p", "hint", "列表为空"));
+        };
+        const addValue = () => {
+          const value = input.value.trim().replace(/\.exe$/i, "");
+          if (!value) return;
+          if (!state.settings[key].some((item) => item.toLowerCase() === value.toLowerCase()))
+            state.settings[key].push(value);
+          input.value = "";
+          draw();
+          input.focus();
+        };
+        addItem.addEventListener("click", addValue);
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") addValue();
+        });
+        add.append(input, addItem);
+        section.append(add, chips);
+        body.append(section);
+        draw();
+      }
+
+      function renderNetwork() {
+        const list = element("div", "settings-list");
+        const row = (label, control, hint) => {
+          const line = element("div", "setting-row");
+          line.append(element("div", "setting-name", label));
+          const value = element("div", "setting-value");
+          value.append(control);
+          if (hint) value.append(element("div", "hint", hint));
+          line.append(value);
+          list.append(line);
+          return control;
+        };
+        const loopback = document.createElement("input");
+        loopback.type = "checkbox";
+        loopback.checked = !!state.settings.listenLoopback;
+        const loopbackLabel = element("label", "check-row");
+        loopbackLabel.append(loopback, element("span", "", "仅允许本机访问（127.0.0.1）"));
+        row("监听范围", loopbackLabel, "本机模式下不需要 Token 校验。");
+
+        const ip = element("input", "field");
+        ip.readOnly = true;
+        ip.value = state.listenIp || "未检测到可用的局域网 IPv4 地址";
+        row("局域网 IP", ip, "只读，由系统自动检测。");
+
+        const port = element("input", "input field");
+        port.type = "number";
+        port.min = "1";
+        port.max = "65535";
+        port.value = String(state.settings.listenPort || 12000);
+        row("监听端口", port);
+
+        const requireToken = document.createElement("input");
+        requireToken.type = "checkbox";
+        requireToken.checked = !!state.settings.requireToken;
+        const tokenCheck = element("label", "check-row");
+        tokenCheck.append(requireToken, element("span", "", "要求请求提供有效 Token"));
+        row("访问校验", tokenCheck);
+
+        const token = element("input", "field");
+        token.type = "password";
+        token.autocomplete = "new-password";
+        token.value = state.settings.token || "";
+        row("Token", token, "启用校验时至少需要 24 个字符。");
+
+        const reveal = document.createElement("input");
+        reveal.type = "checkbox";
+        const revealLabel = element("label", "check-row");
+        revealLabel.append(reveal, element("span", "", "显示 Token"));
+        row("", revealLabel);
+
+        const updateAvailability = () => {
+          const local = loopback.checked;
+          ip.disabled = local;
+          requireToken.disabled = local;
+          token.disabled = local || !requireToken.checked;
+          reveal.disabled = token.disabled;
+        };
+        loopback.addEventListener("change", updateAvailability);
+        requireToken.addEventListener("change", updateAvailability);
+        reveal.addEventListener("change", () => { token.type = reveal.checked ? "text" : "password"; });
+        updateAvailability();
+
+        body.append(list, element("p", "hint", "修改网络设置并保存后，程序会自动重启以应用新配置。"));
+        body.dataset.networkControls = "true";
+        body._network = { loopback, port, requireToken, token };
+      }
+
+      function requestUsage() {
+        const range = body.dataset.usageRange || "all";
+        if (range === "custom") {
+          const fromValue = body.querySelector("#usage-from").value;
+          const toValue = body.querySelector("#usage-to").value;
+          if (!fromValue || !toValue || new Date(fromValue) >= new Date(toValue)) {
+            showToast("请选择有效的开始和结束时间");
+            return;
+          }
+          send("usage", {
+            from: new Date(fromValue).toISOString(),
+            to: new Date(toValue).toISOString(),
+            sortBy,
+            descending
+          });
+          return;
+        }
+        const end = new Date();
+        let start = null;
+        if (range === "hour") start = new Date(end.getTime() - 60 * 60 * 1000);
+        if (range === "day") start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
+        if (range === "week") start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
+        if (range === "month") start = new Date(end.getTime() - 30 * 24 * 60 * 60 * 1000);
+        if (range === "year") start = new Date(end.getTime() - 365 * 24 * 60 * 60 * 1000);
+        send("usage", {
+          from: start ? start.toISOString() : null,
+          to: start ? end.toISOString() : null,
+          sortBy,
+          descending
+        });
+      }
+
+      function syncCurrentPage() {
+        if (!state) return;
+        if (activePage === "mappings") {
+          const rows = [...body.querySelectorAll("tbody tr")].filter((row) => row.querySelector(".cell-input"));
+          state.settings.nameMappings = rows.map((row) => {
+            const mapping = {};
+            for (const input of row.querySelectorAll(".cell-input")) mapping[input.dataset.key] = input.value.trim();
+            return mapping;
+          });
+        } else if (activePage === "network" && body._network) {
+          state.settings.listenLoopback = body._network.loopback.checked;
+          state.settings.listenPort = Number(body._network.port.value);
+          state.settings.requireToken = body._network.requireToken.checked;
+          state.settings.token = body._network.token.value.trim();
+        }
+      }
+
+      function renderUsage() {
+        const toolbar = element("div", "toolbar");
+        body.dataset.usageRange = "all";
+        const rangePicker = element("div", "range-picker");
+        const trigger = button("全部时间⌄", "field picker-trigger");
+        const menu = element("div", "picker-menu");
+        const rangeOptions = [["all", "全部时间"], ["hour", "最近一小时"], ["day", "最近一天"], ["week", "最近一周"], ["month", "最近一月"], ["year", "最近一年"], ["custom", "自定义范围"]];
+        for (const [value, label] of rangeOptions) {
+          const option = button(label, "picker-option");
+          option.addEventListener("click", () => {
+            body.dataset.usageRange = value;
+            trigger.textContent = `${label}⌄`;
+            for (const item of menu.children) item.classList.toggle("active", item === option);
+            menu.classList.remove("open");
+            custom.classList.toggle("visible", value === "custom");
+            if (value !== "custom") requestUsage();
+          });
+          menu.append(option);
+        }
+        trigger.addEventListener("click", () => menu.classList.toggle("open"));
+        rangePicker.append(trigger, menu);
+        const custom = element("div", "custom-range");
+        const from = element("input", "field");
+        from.type = "datetime-local";
+        from.id = "usage-from";
+        const to = element("input", "field");
+        to.type = "datetime-local";
+        to.id = "usage-to";
+        const apply = button("应用");
+        apply.addEventListener("click", requestUsage);
+        custom.append(element("span", "small-label", "从"), from, element("span", "small-label", "至"), to, apply);
+        toolbar.append(element("span", "small-label", "时间范围"), rangePicker, custom);
+        body.append(toolbar);
+
+        const layout = element("div", "usage-layout");
+        const tableWrap = element("div", "table-wrap");
+        const table = element("table");
+        const header = element("tr");
+        for (const [key, label] of [["category", "分类"], ["name", "应用"], ["count", "次数"], ["duration", "时长"]]) {
+          const th = element("th", "", label);
+          th.tabIndex = 0;
+          th.addEventListener("click", () => {
+            descending = sortBy === key ? !descending : true;
+            sortBy = key;
+            requestUsage();
+          });
+          header.append(th);
+        }
+        const thead = element("thead");
+        thead.append(header);
+        const rows = element("tbody");
+        table.append(thead, rows);
+        tableWrap.append(table);
+        const chart = element("div", "chart");
+        layout.append(tableWrap, chart);
+        body.append(layout);
+        body._usageRows = rows;
+        body._usageChart = chart;
+        requestUsage();
+      }
+
+      function formatDuration(seconds) {
+        const value = Math.max(0, Number(seconds) || 0);
+        const days = Math.floor(value / 86400);
+        const hours = Math.floor(value % 86400 / 3600);
+        const minutes = Math.floor(value % 3600 / 60);
+        const remainder = Math.floor(value % 60);
+        return days ? `${days}天 ${String(hours).padStart(2,"0")}:${String(minutes).padStart(2,"0")}` :
+          `${String(hours).padStart(2,"0")}:${String(minutes).padStart(2,"0")}:${String(remainder).padStart(2,"0")}`;
+      }
+
+      function drawUsage(items) {
+        usageRows = Array.isArray(items) ? items : [];
+        const rows = body._usageRows;
+        const chart = body._usageChart;
+        if (!rows || !chart) return;
+        rows.replaceChildren();
+        chart.replaceChildren();
+        if (!usageRows.length) {
+          const emptyRow = element("tr");
+          const emptyCell = element("td", "empty", "暂无统计记录");
+          emptyCell.colSpan = 4;
+          emptyRow.append(emptyCell);
+          rows.append(emptyRow);
+        }
+        for (const item of usageRows) {
+          const row = element("tr");
+          for (const value of [item.category, item.appName, String(item.count), formatDuration(item.durationSeconds)]) {
+            const cell = element("td", "", value ?? "");
+            if (value === String(item.count) || value === formatDuration(item.durationSeconds)) cell.className = "numeric";
+            row.append(cell);
+          }
+          rows.append(row);
+        }
+        const max = Math.max(1, ...usageRows.slice(0, 7).map((item) => Number(item.durationSeconds) || 0));
+        for (const item of usageRows.slice(0, 7)) {
+          const bar = element("div", "bar-row");
+          const name = element("span", "", item.appName || "未命名");
+          name.title = item.appName || "";
+          const track = element("div", "bar-track");
+          const fill = element("div", "bar-fill");
+          fill.style.width = `${Math.max(2, (Number(item.durationSeconds) || 0) / max * 100)}%`;
+          track.append(fill);
+          bar.append(name, track, element("span", "bar-value", formatDuration(item.durationSeconds)));
+          chart.append(bar);
+        }
+      }
+
+      function renderLogs() {
+        const toolbar = element("div", "toolbar");
+        const refresh = button("刷新");
+        refresh.addEventListener("click", () => send("logs"));
+        const clear = button("清空记录", "button subtle danger", () => document.getElementById("clear-dialog").classList.add("open"));
+        toolbar.append(refresh, clear);
+        body.append(toolbar);
+        const table = element("table");
+        const header = element("tr");
+        for (const label of ["时间", "类型", "分类", "应用", "详情"]) header.append(element("th", "", label));
+        const thead = element("thead");
+        thead.append(header);
+        const rows = element("tbody");
+        table.append(thead, rows);
+        const wrap = element("div", "table-wrap");
+        wrap.append(table);
+        body.append(wrap);
+        body._logRows = rows;
+        send("logs");
+      }
+
+      function drawLogs(items) {
+        const rows = body._logRows;
+        if (!rows) return;
+        rows.replaceChildren();
+        if (!Array.isArray(items) || !items.length) {
+          const row = element("tr");
+          const cell = element("td", "empty", "暂无记录");
+          cell.colSpan = 5;
+          row.append(cell);
+          rows.append(row);
+          return;
+        }
+        for (const item of items) {
+          const row = element("tr");
+          for (const [value, className] of [
+            [item.time, "numeric"], [item.type, ""], [item.category, ""], [item.appName, ""], [item.message, "log-message"]
+          ]) row.append(element("td", className, value || ""));
+          rows.append(row);
+        }
+      }
+
+      document.getElementById("save").addEventListener("click", () => {
+        if (!state) return;
+        syncCurrentPage();
+        const updated = JSON.parse(JSON.stringify(state.settings));
+        send("save", { settings: updated });
+      });
+      document.getElementById("cancel").addEventListener("click", () => send("close"));
+      document.getElementById("clear-cancel").addEventListener("click", () => document.getElementById("clear-dialog").classList.remove("open"));
+      document.getElementById("clear-confirm").addEventListener("click", () => {
+        document.getElementById("clear-dialog").classList.remove("open");
+        send("clear-logs");
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") send("close");
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          document.getElementById("save").click();
+        }
+      });
+      document.addEventListener("click", (event) => {
+        if (!event.target.closest(".range-picker"))
+          document.querySelectorAll(".picker-menu.open").forEach((menu) => menu.classList.remove("open"));
+      });
+
+      bridge.addEventListener("message", (event) => {
+        const message = event.data;
+        if (message.type === "initial") {
+          state = message.data;
+          document.documentElement.dataset.theme = state.dark ? "dark" : "light";
+          document.getElementById("footer-note").textContent = "更改仅在点击“保存更改”后生效";
+          selectPage(state.openLogs ? "logs" : "mappings");
+        } else if (message.type === "usage") drawUsage(message.data);
+        else if (message.type === "logs") drawLogs(message.data);
+        else if (message.type === "logs-cleared") {
+          drawLogs([]);
+          showToast("本机记录已清空");
+        } else if (message.type === "error") showToast(message.data);
+        else if (message.type === "saved") showToast("设置已保存");
+      });
+
+      send("ready");
+    })();
+  </script>
+</body>
+</html>

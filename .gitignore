@@ -1,0 +1,18 @@
+# Build output
+bin/
+obj/
+publish/
+
+# Visual Studio
+.vs/
+
+# Test artifacts / screenshots
+test-results/
+
+# User-specific
+*.user
+*.suo
+
+# OS
+Thumbs.db
+desktop.ini
