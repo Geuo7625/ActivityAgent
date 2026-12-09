@@ -2214,7 +2214,7 @@ internal static class Program
         private const int CaptionButtonHeight = 32;
 
         private System.Windows.Forms.Timer? _blurTimer;
-        private Control? _titleSpacer;
+        private Padding _windowInset = Padding.Empty;
         private int _titleHover = -1;
 
         public AcrylicSettingsForm()
@@ -2309,36 +2309,53 @@ internal static class Program
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            // Reserve the top strip only. The form paints the title bar itself,
-            // so there is exactly one background surface for the whole window.
-            _titleSpacer = new TitleBarSpacer
-            {
-                Dock = DockStyle.Top,
-                Height = TitleBarHeight
-            };
-            Controls.Add(_titleSpacer);
-            var fill = Controls.Cast<Control>().FirstOrDefault(c => c.Dock == DockStyle.Fill);
-            Controls.SetChildIndex(_titleSpacer, Controls.Count - 1);
-            if (fill is not null)
-                Controls.SetChildIndex(fill, 0);
-
+            // The title bar is painted by the form itself and reserved with
+            // Padding, so the window keeps exactly one background surface: a
+            // separate child window would sit outside the blur.
             ApplyThemeRecursive(this);
+            UpdateMaximizedPadding();
         }
 
-        protected override void OnLayout(LayoutEventArgs e)
+        protected override void OnResize(EventArgs e)
         {
-            base.OnLayout(e);
-            // The strip is created in OnLoad, so its height is re-asserted here
-            // to keep it in step with the title bar metrics.
-            if (_titleSpacer is not null && _titleSpacer.Height != TitleBarHeight)
-                _titleSpacer.Height = TitleBarHeight;
+            base.OnResize(e);
+            UpdateMaximizedPadding();
+            Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBottom));
         }
 
-        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        /// <summary>Top of the title strip inside the client area.</summary>
+        private int TitleTop => _windowInset.Top;
+
+        /// <summary>Bottom edge of the title strip inside the client area.</summary>
+        private int TitleBottom => _windowInset.Top + TitleBarHeight;
+
+        /// <summary>
+        /// Windows sizes a maximized framed window to the work area plus the
+        /// frame on every side. The client still covers the whole window, so the
+        /// overflowing strip is folded into Padding instead of being clipped:
+        /// the title bar lands on the top edge and the last row of content stays
+        /// above the taskbar.
+        /// </summary>
+        private void UpdateMaximizedPadding()
         {
-            base.OnDpiChanged(e);
-            _titleSpacer?.Invalidate();
-            Invalidate(true);
+            if (!IsHandleCreated)
+                return;
+
+            var inset = Padding.Empty;
+            if (WindowState == FormWindowState.Maximized && UiNative.TryGetWorkArea(Handle, out var work))
+            {
+                var bounds = Bounds;
+                inset = new Padding(
+                    Math.Max(0, work.Left - bounds.Left),
+                    Math.Max(0, work.Top - bounds.Top),
+                    Math.Max(0, bounds.Right - work.Right),
+                    Math.Max(0, bounds.Bottom - work.Bottom));
+            }
+
+            _windowInset = inset;
+            var padding = new Padding(inset.Left, inset.Top + TitleBarHeight, inset.Right, inset.Bottom);
+            if (Padding != padding)
+                Padding = padding;
         }
 
         protected override void OnShown(EventArgs e)
@@ -2361,11 +2378,15 @@ internal static class Program
         }
 
 
+        // Deliberately empty: the acrylic backdrop shows through wherever the
+        // form paints nothing, so the surface must stay untouched and only the
+        // title bar glyphs are drawn on top.
         protected override void OnPaintBackground(PaintEventArgs e) { }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            DrawTitleBar(e.Graphics);
         }
 
         /// <summary>Dialogs show only the close button, exactly like native Windows dialogs.</summary>
@@ -2376,8 +2397,8 @@ internal static class Program
         private int CaptionStripWidth => CaptionSlotCount * CaptionButtonWidth;
 
         private Rectangle CaptionSlotBounds(int slot) =>
-            new(ClientSize.Width - (CaptionSlotCount - slot) * CaptionButtonWidth,
-                (TitleBarHeight - CaptionButtonHeight) / 2,
+            new(ClientSize.Width - _windowInset.Right - (CaptionSlotCount - slot) * CaptionButtonWidth,
+                TitleTop + (TitleBarHeight - CaptionButtonHeight) / 2,
                 CaptionButtonWidth, CaptionButtonHeight);
 
         private int CaptionSlotAt(Point point)
@@ -2404,15 +2425,13 @@ internal static class Program
             if (_titleHover == kind)
                 return;
             _titleHover = kind;
-            if (_titleSpacer is not null)
-                _titleSpacer.Invalidate();
-            else
-                Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBarHeight));
+            Invalidate(new Rectangle(0, TitleTop, ClientSize.Width, TitleBarHeight));
         }
 
         private int HitTestClient(Point point)
         {
-            if (point.Y < 0 || point.Y >= TitleBarHeight)
+            var y = point.Y - TitleTop;
+            if (y < 0 || y >= TitleBarHeight)
                 return HtClient;
 
             // The caption buttons win over everything else in the strip, exactly
@@ -2433,12 +2452,9 @@ internal static class Program
                 case WmNcCalcSize:
                     if (m.WParam != nint.Zero)
                     {
-                        // Client area == window rect, so the native frame is never
-                        // painted and the acrylic sheet stays uniform from the
-                        // title bar down to the last pixel. A maximized window is
-                        // inflated by the frame on every side, so the client is
-                        // pinned to the monitor work area instead.
-                        UiNative.AdjustClientRect(Handle, m.LParam);
+                        // Client area == window rect. The native frame is never
+                        // painted, so the acrylic sheet stays uniform from the
+                        // title bar down to the last pixel.
                         m.Result = nint.Zero;
                         return;
                     }
@@ -2482,18 +2498,19 @@ internal static class Program
             try
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                var textLeft = 36;
+                var top = TitleTop;
+                var textLeft = _windowInset.Left + 36;
                 try
                 {
                     var icon = Icon is not null ? Icon : SystemIcons.Application;
                     using var bitmap = icon.ToBitmap();
-                    g.DrawImage(bitmap, new Rectangle(12, (TitleBarHeight - 16) / 2, 16, 16));
+                    g.DrawImage(bitmap, new Rectangle(_windowInset.Left + 12, top + (TitleBarHeight - 16) / 2, 16, 16));
                 }
                 catch { /* title text and buttons still render if the icon fails */ }
 
-                var textWidth = Math.Max(40, ClientSize.Width - textLeft - CaptionStripWidth - 8);
+                var textWidth = Math.Max(40, ClientSize.Width - _windowInset.Horizontal - textLeft - CaptionStripWidth - 8);
                 UiTheme.DrawText(g, Text, UiTheme.Font,
-                    new Rectangle(textLeft, 0, textWidth, TitleBarHeight),
+                    new Rectangle(textLeft, top, textWidth, TitleBarHeight),
                     UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left);
 
                 var maximized = WindowState == FormWindowState.Maximized;
@@ -2551,7 +2568,7 @@ internal static class Program
         public void SetTitle(string title, string subtitle = "", string iconSvg = "")
         {
             Text = title;
-            Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBarHeight));
+            Invalidate(new Rectangle(0, TitleTop, ClientSize.Width, TitleBarHeight));
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -2562,33 +2579,6 @@ internal static class Program
                 e.SuppressKeyPress = true;
             }
             base.OnKeyDown(e);
-        }
-    }
-
-    private sealed class TitleBarSpacer : Control
-    {
-        public TitleBarSpacer()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                     ControlStyles.OptimizedDoubleBuffer, true);
-            // Fill with the same black DWM colour key as every other surface.
-            // Painting nothing here left the strip outside the blur, which only
-            // showed once a bright desktop sat behind a maximized window.
-            BackColor = UiTheme.ControlBack;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            (Parent as AcrylicSettingsForm)?.DrawTitleBar(e.Graphics);
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            // Hit testing must fall through to the form: the title strip is its
-            // non-client caption area, so Windows drives dragging, double-click
-            // maximize, snap layouts and the caption buttons natively.
-            if (m.Msg == 0x0084) { m.Result = (nint)(-1); return; }   // HTTRANSPARENT
-            base.WndProc(ref m);
         }
     }
 
@@ -3293,6 +3283,13 @@ internal static class Program
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct NativeRect
         {
             public int Left;
@@ -3302,12 +3299,13 @@ internal static class Program
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct NcCalcSizeParams
+        private struct MinMaxInfo
         {
-            public NativeRect Client;
-            public NativeRect Window;
-            public NativeRect OldClient;
-            public nint WindowPos;
+            public NativePoint Reserved;
+            public NativePoint MaxSize;
+            public NativePoint MaxPosition;
+            public NativePoint MinTrackSize;
+            public NativePoint MaxTrackSize;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -3337,41 +3335,24 @@ internal static class Program
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsZoomed(nint hwnd);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool TrackMouseEvent(ref TrackMouseEventData data);
 
-        /// <summary>
-        /// The client area covers the whole window, so no frame is ever drawn.
-        /// A maximized window is inflated by the frame on all four sides, so
-        /// there the client is pinned to the monitor work area: the title bar
-        /// lands on the top edge and nothing hides under the taskbar.
-        /// </summary>
-        public static void AdjustClientRect(nint hwnd, nint ncCalcSizeParams)
+        /// <summary>Screen rect of the monitor work area for the given window.</summary>
+        public static bool TryGetWorkArea(nint hwnd, out Rectangle work)
         {
+            work = Rectangle.Empty;
             try
             {
-                var parameters = Marshal.PtrToStructure<NcCalcSizeParams>(ncCalcSizeParams);
-                if (IsZoomed(hwnd))
-                {
-                    var monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
-                    if (monitor != nint.Zero)
-                    {
-                        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
-                        if (GetMonitorInfo(monitor, ref info))
-                        {
-                            parameters.Client = info.Work;
-                            Marshal.StructureToPtr(parameters, ncCalcSizeParams, false);
-                            return;
-                        }
-                    }
-                }
-                parameters.Client = parameters.Window;
-                Marshal.StructureToPtr(parameters, ncCalcSizeParams, false);
+                var monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+                if (monitor == nint.Zero)
+                    return false;
+                var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+                if (!GetMonitorInfo(monitor, ref info))
+                    return false;
+                work = Rectangle.FromLTRB(info.Work.Left, info.Work.Top, info.Work.Right, info.Work.Bottom);
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
 
         /// <summary>Asks Windows for WM_NCMOUSELEAVE so the caption hover clears.</summary>
@@ -4414,7 +4395,6 @@ internal static class Program
         private readonly List<(string Title, Control Content)> _pages = new();
         private int _selected;
         private int _hover = -1;
-
 
         public int SelectedIndex
         {
