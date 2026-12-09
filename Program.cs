@@ -61,10 +61,13 @@ internal static class Program
     [STAThread]
     public static async Task Main()
     {
-        // Per-monitor V2 DPI awareness. Without this, Windows bitmap-scales every window
-        // on displays above 100% scaling, which makes all text look blurry.
+        // The whole UI is authored in fixed 96-DPI pixels: every custom control
+        // draws with hardcoded paddings, icon sizes and row heights. Rendering at
+        // the monitor DPI would leave those constants behind and tear the layout
+        // apart at anything above 100%, so the process stays DPI-unaware and lets
+        // Windows scale the finished window uniformly instead.
         // Must run before any window or handle is created.
-        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        Application.SetHighDpiMode(HighDpiMode.DpiUnaware);
 
         using var singleInstance = new Mutex(true, @"Local\ActivityAgent", out var isFirstInstance);
         if (!isFirstInstance)
@@ -97,6 +100,7 @@ internal static class Program
         }
 
         LoadSettings();
+
         var startupSettings = Volatile.Read(ref _settings);
         var listenIp = startupSettings.ListenLoopback ? "127.0.0.1" : GetPreferredLocalIPv4Address() ?? startupSettings.ListenIp;
         var listenPort = startupSettings.ListenPort;
@@ -2312,8 +2316,23 @@ internal static class Program
             // The title bar is painted by the form itself and reserved with
             // Padding, so the window keeps exactly one background surface: a
             // separate child window would sit outside the blur.
+            ClampToWorkArea();
             ApplyThemeRecursive(this);
             UpdateMaximizedPadding();
+        }
+
+        /// <summary>
+        /// Windows scales the whole window, so at a high display scale the 96-DPI
+        /// design can be taller than the desktop. Capping it keeps the title bar
+        /// and the footer on screen instead of running past the taskbar.
+        /// </summary>
+        private void ClampToWorkArea()
+        {
+            var work = Screen.FromHandle(Handle).WorkingArea;
+            var width = Math.Min(Width, work.Width);
+            var height = Math.Min(Height, work.Height);
+            if (width != Width || height != Height)
+                Size = new Size(width, height);
         }
 
         protected override void OnResize(EventArgs e)
