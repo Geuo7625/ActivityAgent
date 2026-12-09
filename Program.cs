@@ -1703,7 +1703,7 @@ internal static class Program
             Icon = windowIcon,
             StartPosition = FormStartPosition.CenterScreen,
             ShowInTaskbar = true,
-            MinimizeBox = false,
+            MinimizeBox = true,
             MinimumSize = new Size(openLogs ? 880 : 800, openLogs ? 620 : 540),
             Size = new Size(openLogs ? 1080 : 980, openLogs ? 760 : 660)
         };
@@ -2201,7 +2201,15 @@ internal static class Program
     {
         private const int WmNcHitTest = 0x0084;
         private const int WmMouseMove = 0x0200;
+        private const int WmNcCalcSize = 0x0083;
+        private const int WmNcMouseMove = 0x00A0;
+        private const int WmNcMouseLeave = 0x02A2;
+        private const int WmGetMinMaxInfo = 0x0024;
         private const int HtCaption = 2;
+        private const int HtClient = 1;
+        private const int HtMinButton = 8;
+        private const int HtMaxButton = 9;
+        private const int HtClose = 20;
         private const int TitleBarHeight = 36;
         private const int CaptionButtonWidth = 46;
         private const int CaptionButtonHeight = 32;
@@ -2212,10 +2220,12 @@ internal static class Program
 
         public AcrylicSettingsForm()
         {
-            // Same recipe as the tray popup: no native frame anywhere, and the
-            // form owns the only tinted surface. DWM blur-behind therefore
-            // covers the title bar and the whole client area identically.
-            FormBorderStyle = FormBorderStyle.None;
+            // A standard overlapped window (WS_CAPTION + WS_THICKFRAME) is what
+            // DWM animates on open/close/minimize/maximize, and what Windows 11
+            // offers snap layouts for. WM_NCCALCSIZE then reports a zero-sized
+            // non-client area, so the native frame is never painted and the one
+            // acrylic surface still covers the title bar and the content alike.
+            FormBorderStyle = FormBorderStyle.Sizable;
             // Standalone windows stay off the taskbar by default; the real
             // settings/dialog windows opt in via ShowInTaskbar = true. Menus,
             // the tray popup and message dialogs keep this disabled.
@@ -2228,7 +2238,7 @@ internal static class Program
             ForeColor = UiTheme.Text;
             Font = UiTheme.Font;
 
-            UiNative.PrepareWindow(this, UiTheme.RadiusCard);
+            UiNative.PrepareCaptionWindow(this);
 
             _blurTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _blurTimer.Tick += (_, _) =>
@@ -2297,17 +2307,6 @@ internal static class Program
             UiNative.ApplyBlur(Handle);
         }
 
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == WmMouseMove)
-            {
-                var raw = (long)m.LParam;
-                var point = new Point(unchecked((short)raw), unchecked((short)(raw >> 16)));
-                UpdateTitleHover(point);
-            }
-            base.WndProc(ref m);
-        }
-
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
@@ -2354,86 +2353,123 @@ internal static class Program
             base.OnPaint(e);
         }
 
-        private Rectangle TitleButtonBounds(int index) =>
-            new(ClientSize.Width - (3 - index) * CaptionButtonWidth,
+        /// <summary>Dialogs show only the close button, exactly like native Windows dialogs.</summary>
+        protected virtual bool ShowMinMaxButtons => true;
+
+        private int CaptionSlotCount => ShowMinMaxButtons ? 3 : 1;
+
+        private int CaptionStripWidth => CaptionSlotCount * CaptionButtonWidth;
+
+        private Rectangle CaptionSlotBounds(int slot) =>
+            new(ClientSize.Width - (CaptionSlotCount - slot) * CaptionButtonWidth,
                 (TitleBarHeight - CaptionButtonHeight) / 2,
                 CaptionButtonWidth, CaptionButtonHeight);
 
-        private int TitleButtonHit(Point point)
+        private int CaptionSlotAt(Point point)
         {
-            for (var i = 0; i < 3; i++)
-                if (TitleButtonBounds(i).Contains(point))
-                    return i;
+            for (var slot = 0; slot < CaptionSlotCount; slot++)
+                if (CaptionSlotBounds(slot).Contains(point))
+                    return slot;
             return -1;
         }
 
-        internal void UpdateTitleHover(Point point)
+        /// <summary>0 = minimize, 1 = maximize/restore, 2 = close.</summary>
+        private int CaptionKindAt(Point point)
         {
-            var hit = point.Y >= 0 && point.Y < TitleBarHeight ? TitleButtonHit(point) : -1;
-            if (hit == _titleHover)
-                return;
-            _titleHover = hit;
-            Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBarHeight));
+            var slot = CaptionSlotAt(point);
+            if (slot < 0)
+                return -1;
+            return ShowMinMaxButtons ? slot : 2;
         }
 
-        internal void ClearTitleHover()
+        private int CaptionKindForSlot(int slot) => ShowMinMaxButtons ? slot : 2;
+
+        private void SetTitleHover(int kind)
         {
-            if (_titleHover < 0)
+            if (_titleHover == kind)
                 return;
-            _titleHover = -1;
-            Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBarHeight));
+            _titleHover = kind;
+            if (_titleSpacer is not null)
+                _titleSpacer.Invalidate();
+            else
+                Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBarHeight));
         }
 
-        internal void HandleTitleMouseDown(Point point)
+        private int HitTestClient(Point point)
         {
-            if (TitleButtonHit(point) >= 0)
-                return;
-            UiNative.ReleaseCapture();
-            _ = UiNative.SendMessage(Handle, 0x00A1, (nint)2, nint.Zero);
-        }
+            if (point.Y < 0 || point.Y >= TitleBarHeight)
+                return HtClient;
 
-        internal void HandleTitleMouseClick(Point point)
-        {
-            switch (TitleButtonHit(point))
+            // The caption buttons win over everything else in the strip, exactly
+            // like the native frame: the top-right corner is close, not a grip.
+            return CaptionKindAt(point) switch
             {
-                case 0:
-                    WindowState = FormWindowState.Minimized;
+                0 => HtMinButton,
+                1 => HtMaxButton,
+                2 => HtClose,
+                _ => HtCaption
+            };
+        }
+
+        protected override void SetClientSizeCore(int x, int y)
+        {
+            // WM_NCCALCSIZE reports no non-client area, so the window size and
+            // the client size are the same thing. Letting WinForms add a frame
+            // here would grow every window by the invisible border.
+            Size = new Size(x, y);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            switch (m.Msg)
+            {
+                case WmNcCalcSize:
+                    if (m.WParam != nint.Zero)
+                    {
+                        // Client area == window rect. The native frame is never
+                        // painted, so the acrylic sheet stays uniform from the
+                        // title bar down to the last pixel.
+                        m.Result = nint.Zero;
+                        return;
+                    }
                     break;
-                case 1:
-                    WindowState = WindowState == FormWindowState.Maximized
-                        ? FormWindowState.Normal
-                        : FormWindowState.Maximized;
+
+                case WmNcHitTest:
+                {
+                    var raw = (long)m.LParam;
+                    var screen = new Point(unchecked((short)raw), unchecked((short)(raw >> 16)));
+                    m.Result = (nint)HitTestClient(PointToClient(screen));
+                    return;
+                }
+
+                case WmNcMouseMove:
+                    // Windows reports the hit code with every non-client move,
+                    // which is exactly the caption-button hover state.
+                    _ = UiNative.TrackMouseLeave(Handle);
+                    SetTitleHover((int)m.WParam switch
+                    {
+                        HtMinButton => 0,
+                        HtMaxButton => 1,
+                        HtClose => 2,
+                        _ => -1
+                    });
                     break;
-                case 2:
-                    Close();
+
+                case WmNcMouseLeave:
+                    SetTitleHover(-1);
+                    break;
+
+                case WmGetMinMaxInfo:
+                    base.WndProc(ref m);
+                    UiNative.ApplyWorkAreaMaximizedBounds(Handle, m.LParam);
+                    return;
+
+                case WmMouseMove:
+                    SetTitleHover(-1);
                     break;
             }
-        }
 
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            UpdateTitleHover(e.Location);
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            ClearTitleHover();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button == MouseButtons.Left && e.Y >= 0 && e.Y < TitleBarHeight)
-                HandleTitleMouseDown(e.Location);
-        }
-
-        protected override void OnMouseClick(MouseEventArgs e)
-        {
-            base.OnMouseClick(e);
-            if (e.Button == MouseButtons.Left && e.Y >= 0 && e.Y < TitleBarHeight)
-                HandleTitleMouseClick(e.Location);
+            base.WndProc(ref m);
         }
 
         internal void DrawTitleBar(Graphics g)
@@ -2450,55 +2486,61 @@ internal static class Program
                 }
                 catch { /* title text and buttons still render if the icon fails */ }
 
-                var textWidth = Math.Max(40, ClientSize.Width - textLeft - CaptionButtonWidth * 3 - 8);
+                var textWidth = Math.Max(40, ClientSize.Width - textLeft - CaptionStripWidth - 8);
                 UiTheme.DrawText(g, Text, UiTheme.Font,
                     new Rectangle(textLeft, 0, textWidth, TitleBarHeight),
                     UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left);
 
                 var maximized = WindowState == FormWindowState.Maximized;
-                for (var i = 0; i < 3; i++)
+                for (var slot = 0; slot < CaptionSlotCount; slot++)
                 {
-                    var rect = TitleButtonBounds(i);
-                    var hovered = i == _titleHover;
+                    var kind = CaptionKindForSlot(slot);
+                    var rect = CaptionSlotBounds(slot);
+                    var hovered = kind == _titleHover;
                     if (hovered)
                     {
-                        var hoverColor = i == 2 ? Color.FromArgb(196, 43, 28) : UiTheme.Hover;
+                        var hoverColor = kind == 2 ? Color.FromArgb(196, 43, 28) : UiTheme.Hover;
                         using var hover = new SolidBrush(hoverColor);
                         g.FillRectangle(hover, rect);
                     }
-                    var glyphColor = i == 2 && hovered ? Color.White : UiTheme.Text;
-                    DrawTitleGlyph(g, i, rect, glyphColor, maximized);
+                    var glyphColor = kind == 2 && hovered ? Color.White : UiTheme.Text;
+                    DrawTitleGlyph(g, kind, rect, glyphColor, maximized);
                 }
             }
             catch { }
         }
 
-        private static void DrawTitleGlyph(Graphics g, int index, Rectangle rect, Color color, bool maximized)
+        // Segoe Fluent Icons is the font Windows 11 itself draws the caption
+        // glyphs with; Segoe MDL2 Assets is the Windows 10 equivalent.
+        private static readonly Font CaptionGlyphFont = LoadCaptionGlyphFont();
+
+        private static Font LoadCaptionGlyphFont()
         {
-            var cx = rect.Left + rect.Width / 2;
-            var cy = rect.Top + rect.Height / 2;
-            using var pen = new Pen(color, 1.25f);
-            switch (index)
+            foreach (var name in new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
             {
-                case 0:
-                    g.DrawLine(pen, cx - 5, cy, cx + 5, cy);
-                    break;
-                case 1:
-                    if (maximized)
-                    {
-                        g.DrawRectangle(pen, cx - 7, cy - 7, 10, 10);
-                        g.DrawRectangle(pen, cx - 3, cy - 3, 10, 10);
-                    }
-                    else
-                    {
-                        g.DrawRectangle(pen, cx - 5, cy - 5, 10, 10);
-                    }
-                    break;
-                case 2:
-                    g.DrawLine(pen, cx - 5, cy - 5, cx + 5, cy + 5);
-                    g.DrawLine(pen, cx + 5, cy - 5, cx - 5, cy + 5);
-                    break;
+                try
+                {
+                    var font = new Font(name, 10f, FontStyle.Regular, GraphicsUnit.Point);
+                    if (string.Equals(font.Name, name, StringComparison.OrdinalIgnoreCase))
+                        return font;
+                    font.Dispose();
+                }
+                catch { }
             }
+            return new Font("Segoe UI", 10f);
+        }
+
+        private static void DrawTitleGlyph(Graphics g, int kind, Rectangle rect, Color color, bool maximized)
+        {
+            var glyph = kind switch
+            {
+                0 => "\uE921",                        // ChromeMinimize
+                1 => maximized ? "\uE923" : "\uE922", // ChromeRestore / ChromeMaximize
+                _ => "\uE8BB"                         // ChromeClose
+            };
+            TextRenderer.DrawText(g, glyph, CaptionGlyphFont, rect, color,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
         }
 
         public void SetTitle(string title, string subtitle = "", string iconSvg = "")
@@ -2534,37 +2576,15 @@ internal static class Program
             (Parent as AcrylicSettingsForm)?.DrawTitleBar(e.Graphics);
         }
 
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            (Parent as AcrylicSettingsForm)?.UpdateTitleHover(e.Location);
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            (Parent as AcrylicSettingsForm)?.ClearTitleHover();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button == MouseButtons.Left)
-                (Parent as AcrylicSettingsForm)?.HandleTitleMouseDown(e.Location);
-        }
-
-        protected override void OnMouseClick(MouseEventArgs e)
-        {
-            base.OnMouseClick(e);
-            if (e.Button == MouseButtons.Left)
-                (Parent as AcrylicSettingsForm)?.HandleTitleMouseClick(e.Location);
-        }
-
         protected override void WndProc(ref Message m)
         {
+            // Hit testing must fall through to the form: the title strip is its
+            // non-client caption area, so Windows drives dragging, double-click
+            // maximize, snap layouts and the caption buttons natively.
+            if (m.Msg == 0x0084) { m.Result = (nint)(-1); return; }   // HTTRANSPARENT
             // Never let the default window background erase the title bar
             // surface painted by the parent form.
-            if (m.Msg == 0x0014) { m.Result = nint.Zero; return; }
+            if (m.Msg == 0x0014) { m.Result = nint.Zero; return; }    // WM_ERASEBKGND
             base.WndProc(ref m);
         }
     }
@@ -2597,9 +2617,10 @@ internal static class Program
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = true;
             MinimumSize = new Size(640, 420);
-            // Keep the borderless acrylic surface from AcrylicSettingsForm.
-            MinimizeBox = false;
-            MaximizeBox = false;
+            // Real minimize/maximize boxes so Windows drives the native
+            // transitions and offers snap layouts on the maximize button.
+            MinimizeBox = true;
+            MaximizeBox = true;
             SetTitle("自定义日期范围");
 
             _calendar = new DateRangeCalendar(initialStart, initialEnd);
@@ -3249,6 +3270,119 @@ internal static class Program
                 _ = SetWindowRgn(form.Handle, region, true);
             }
             catch { }
+        }
+
+        /// <summary>
+        /// Caption-window setup. Deliberately no SetWindowRgn here: a window
+        /// region disables every DWM transition, so the corners come from the
+        /// native Windows 11 rounding instead, and the blur stays untouched.
+        /// </summary>
+        public static void PrepareCaptionWindow(Form form)
+        {
+            form.HandleCreated += (_, _) =>
+            {
+                int corner = DwmwcpRound;
+                int noBorder = DwmwaColorNone;
+                _ = DwmSetWindowAttribute(form.Handle, DwmwaWindowCornerPreference, ref corner, sizeof(int));
+                _ = DwmSetWindowAttribute(form.Handle, DwmwaBorderColor, ref noBorder, sizeof(int));
+            };
+            form.Shown += (_, _) => ApplyBlur(form.Handle);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MinMaxInfo
+        {
+            public NativePoint Reserved;
+            public NativePoint MaxSize;
+            public NativePoint MaxPosition;
+            public NativePoint MinTrackSize;
+            public NativePoint MaxTrackSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MonitorInfo
+        {
+            public int Size;
+            public NativeRect Monitor;
+            public NativeRect Work;
+            public int Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TrackMouseEventData
+        {
+            public int Size;
+            public int Flags;
+            public nint HwndTrack;
+            public int HoverTime;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern nint MonitorFromWindow(nint hwnd, int flags);
+
+        [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetMonitorInfo(nint monitor, ref MonitorInfo info);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TrackMouseEvent(ref TrackMouseEventData data);
+
+        /// <summary>
+        /// Keeps a maximized window inside the monitor work area. With a zero
+        /// non-client area Windows would otherwise size the window to the whole
+        /// monitor and the content would slide under the taskbar.
+        /// </summary>
+        public static void ApplyWorkAreaMaximizedBounds(nint hwnd, nint minMaxInfo)
+        {
+            try
+            {
+                var info = Marshal.PtrToStructure<MinMaxInfo>(minMaxInfo);
+                var monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+                if (monitor == nint.Zero)
+                    return;
+                var monitorInfo = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+                if (!GetMonitorInfo(monitor, ref monitorInfo))
+                    return;
+                info.MaxPosition.X = monitorInfo.Work.Left - monitorInfo.Monitor.Left;
+                info.MaxPosition.Y = monitorInfo.Work.Top - monitorInfo.Monitor.Top;
+                info.MaxSize.X = monitorInfo.Work.Right - monitorInfo.Work.Left;
+                info.MaxSize.Y = monitorInfo.Work.Bottom - monitorInfo.Work.Top;
+                Marshal.StructureToPtr(info, minMaxInfo, false);
+            }
+            catch { }
+        }
+
+        /// <summary>Asks Windows for WM_NCMOUSELEAVE so the caption hover clears.</summary>
+        public static bool TrackMouseLeave(nint hwnd)
+        {
+            try
+            {
+                var data = new TrackMouseEventData
+                {
+                    Size = Marshal.SizeOf<TrackMouseEventData>(),
+                    Flags = 0x00000002 | 0x00000010, // TME_LEAVE | TME_NONCLIENT
+                    HwndTrack = hwnd
+                };
+                return TrackMouseEvent(ref data);
+            }
+            catch { return false; }
         }
 
         public static void BeginDrag(Control control)
@@ -4655,6 +4789,11 @@ internal static class Program
         private readonly UiButton _primary;
         private readonly UiButton? _secondary;
 
+        // Native message boxes carry a close button and nothing else: a fixed
+        // modal dialog has no meaningful minimized or maximized state, and a
+        // minimize box without a taskbar button would hide it for good.
+        protected override bool ShowMinMaxButtons => false;
+
         public UiDialogForm(string message, string title, UiDialogButtons buttons, UiDialogIcon icon)
         {
             _icon = icon;
@@ -4665,6 +4804,8 @@ internal static class Program
                 UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left).Height;
             ClientSize = new Size(width, 46 + Math.Max(56, textHeight + 16) + 64);
             StartPosition = FormStartPosition.CenterParent;
+            MinimizeBox = false;
+            MaximizeBox = false;
             SetTitle(title, "", icon == UiDialogIcon.Error ? UiIcons.Warning : UiIcons.InfoCircle);
 
             var label = new UiLabel(message)
