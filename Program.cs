@@ -61,13 +61,9 @@ internal static class Program
     [STAThread]
     public static async Task Main()
     {
-        // The whole UI is authored in fixed 96-DPI pixels: every custom control
-        // draws with hardcoded paddings, icon sizes and row heights. Rendering at
-        // the monitor DPI would leave those constants behind and tear the layout
-        // apart at anything above 100%, so the process stays DPI-unaware and lets
-        // Windows scale the finished window uniformly instead.
+        // Per-monitor V2: text is rendered at the real device DPI and stays sharp.
         // Must run before any window or handle is created.
-        Application.SetHighDpiMode(HighDpiMode.DpiUnaware);
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
         using var singleInstance = new Mutex(true, @"Local\ActivityAgent", out var isFirstInstance);
         if (!isFirstInstance)
@@ -416,6 +412,11 @@ internal static class Program
 
     // Always use the icon embedded in this EXE for ordinary application windows,
     // independent of any user-selected custom tray icon.
+    private static Icon? _appIcon;
+
+    /// <summary>The EXE's own icon, loaded once and shared by every window.</summary>
+    private static Icon AppIcon => _appIcon ??= LoadExecutableIcon();
+
     private static Icon LoadExecutableIcon()
     {
         var executablePath = Environment.ProcessPath;
@@ -2229,11 +2230,22 @@ internal static class Program
             // non-client area, so the native frame is never painted and the one
             // acrylic surface still covers the title bar and the content alike.
             FormBorderStyle = FormBorderStyle.Sizable;
+            // No legacy sizing grip in the corner: the window has no native frame
+            // for it to belong to.
+            SizeGripStyle = SizeGripStyle.Hide;
             // Standalone windows stay off the taskbar by default; the real
             // settings/dialog windows opt in via ShowInTaskbar = true. Menus,
             // the tray popup and message dialogs keep this disabled.
             ShowInTaskbar = false;
-            AutoScaleMode = AutoScaleMode.None;
+            // Every window in the app carries the executable's own icon; child
+            // dialogs inherit it instead of falling back to a stock system icon.
+            Icon = AppIcon;
+            // The whole UI is authored at 96 DPI in fixed pixels, so the form has
+            // to be scaled by the monitor ratio itself. Dpi (not Font) mode is the
+            // right one: GDI+ already resolves the point sizes per device DPI, so
+            // only the layout rectangles need scaling.
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
             DoubleBuffered = true;
             ResizeRedraw = true;
             KeyPreview = true;
@@ -2313,26 +2325,72 @@ internal static class Program
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            // The title bar is painted by the form itself and reserved with
-            // Padding, so the window keeps exactly one background surface: a
-            // separate child window would sit outside the blur.
-            ClampToWorkArea();
+            ApplyDpiScale();
+            FitToWorkArea();
             ApplyThemeRecursive(this);
             UpdateMaximizedPadding();
+            OnDpiScaled();
         }
 
+        /// <summary>Scales a 96-DPI design value to the current monitor.</summary>
+        protected int S(int logical) => Math.Max(1, (int)Math.Round(logical * DeviceDpi / 96.0));
+
+        private bool _dpiScaled;
+
         /// <summary>
-        /// Windows scales the whole window, so at a high display scale the 96-DPI
-        /// design can be taller than the desktop. Capping it keeps the title bar
-        /// and the footer on screen instead of running past the taskbar.
+        /// Scales the whole tree once, by the monitor ratio. Control.Scale walks
+        /// docked and anchored children for us, but it leaves Padding alone, so
+        /// that is corrected here.
         /// </summary>
-        private void ClampToWorkArea()
+        private void ApplyDpiScale()
+        {
+            if (_dpiScaled)
+                return;
+            _dpiScaled = true;
+            var factor = DeviceDpi / 96f;
+            if (Math.Abs(factor - 1f) < 0.01f)
+                return;
+            UiTheme.DpiScale = factor;
+            SuspendLayout();
+            Scale(new SizeF(factor, factor));
+            Padding = new Padding(S(Padding.Left), S(Padding.Top), S(Padding.Right), S(Padding.Bottom));
+            ResumeLayout(true);
+        }
+
+        /// <summary>Runs after the tree is scaled, so layout handlers can recompute
+        /// their positions with the scaled metrics.</summary>
+        protected virtual void OnDpiScaled() { }
+
+        /// <summary>
+        /// Scaling happens after StartPosition has already placed the window, so
+        /// the scaled window can hang off the screen. Re-centre it on its parent
+        /// (or the work area) and cap it to the monitor.
+        /// </summary>
+        private void FitToWorkArea()
         {
             var work = Screen.FromHandle(Handle).WorkingArea;
             var width = Math.Min(Width, work.Width);
             var height = Math.Min(Height, work.Height);
-            if (width != Width || height != Height)
-                Size = new Size(width, height);
+
+            int x, y;
+            if (StartPosition == FormStartPosition.CenterParent && Owner is not null)
+            {
+                var owner = Owner.Bounds;
+                x = owner.Left + (owner.Width - width) / 2;
+                y = owner.Top + (owner.Height - height) / 2;
+            }
+            else
+            {
+                x = work.Left + (work.Width - width) / 2;
+                y = work.Top + (work.Height - height) / 2;
+            }
+
+            x = Math.Max(work.Left, Math.Min(x, work.Right - width));
+            y = Math.Max(work.Top, Math.Min(y, work.Bottom - height));
+
+            var bounds = new Rectangle(x, y, width, height);
+            if (Bounds != bounds)
+                Bounds = bounds;
         }
 
         protected override void OnResize(EventArgs e)
@@ -2346,7 +2404,7 @@ internal static class Program
         private int TitleTop => _windowInset.Top;
 
         /// <summary>Bottom edge of the title strip inside the client area.</summary>
-        private int TitleBottom => _windowInset.Top + TitleBarHeight;
+        private int TitleBottom => _windowInset.Top + TitleBarPx;
 
         /// <summary>
         /// Windows sizes a maximized framed window to the work area plus the
@@ -2372,7 +2430,7 @@ internal static class Program
             }
 
             _windowInset = inset;
-            var padding = new Padding(inset.Left, inset.Top + TitleBarHeight, inset.Right, inset.Bottom);
+            var padding = new Padding(inset.Left, inset.Top + TitleBarPx, inset.Right, inset.Bottom);
             if (Padding != padding)
                 Padding = padding;
         }
@@ -2413,12 +2471,18 @@ internal static class Program
 
         private int CaptionSlotCount => ShowMinMaxButtons ? 3 : 1;
 
-        private int CaptionStripWidth => CaptionSlotCount * CaptionButtonWidth;
+        private int CaptionStripWidth => CaptionSlotCount * CaptionWidthPx;
+
+        private int TitleBarPx => S(TitleBarHeight);
+
+        private int CaptionWidthPx => S(CaptionButtonWidth);
+
+        private int CaptionHeightPx => S(CaptionButtonHeight);
 
         private Rectangle CaptionSlotBounds(int slot) =>
-            new(ClientSize.Width - _windowInset.Right - (CaptionSlotCount - slot) * CaptionButtonWidth,
-                TitleTop + (TitleBarHeight - CaptionButtonHeight) / 2,
-                CaptionButtonWidth, CaptionButtonHeight);
+            new(ClientSize.Width - _windowInset.Right - (CaptionSlotCount - slot) * CaptionWidthPx,
+                TitleTop + (TitleBarPx - CaptionHeightPx) / 2,
+                CaptionWidthPx, CaptionHeightPx);
 
         private int CaptionSlotAt(Point point)
         {
@@ -2444,13 +2508,13 @@ internal static class Program
             if (_titleHover == kind)
                 return;
             _titleHover = kind;
-            Invalidate(new Rectangle(0, TitleTop, ClientSize.Width, TitleBarHeight));
+            Invalidate(new Rectangle(0, TitleTop, ClientSize.Width, TitleBarPx));
         }
 
         private int HitTestClient(Point point)
         {
             var y = point.Y - TitleTop;
-            if (y < 0 || y >= TitleBarHeight)
+            if (y < 0 || y >= TitleBarPx)
                 return HtClient;
 
             // The caption buttons win over everything else in the strip, exactly
@@ -2518,18 +2582,19 @@ internal static class Program
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 var top = TitleTop;
-                var textLeft = _windowInset.Left + 36;
+                var textLeft = _windowInset.Left + S(36);
                 try
                 {
-                    var icon = Icon is not null ? Icon : SystemIcons.Application;
-                    using var bitmap = icon.ToBitmap();
-                    g.DrawImage(bitmap, new Rectangle(_windowInset.Left + 12, top + (TitleBarHeight - 16) / 2, 16, 16));
+                    var icon = Icon ?? SystemIcons.Application;
+                    var iconSize = S(16);
+                    UiNative.DrawIcon(g, icon,
+                        new Rectangle(_windowInset.Left + S(12), top + (TitleBarPx - iconSize) / 2, iconSize, iconSize));
                 }
                 catch { /* title text and buttons still render if the icon fails */ }
 
-                var textWidth = Math.Max(40, ClientSize.Width - _windowInset.Horizontal - textLeft - CaptionStripWidth - 8);
+                var textWidth = Math.Max(S(40), ClientSize.Width - _windowInset.Horizontal - textLeft - CaptionStripWidth - S(8));
                 UiTheme.DrawText(g, Text, UiTheme.Font,
-                    new Rectangle(textLeft, top, textWidth, TitleBarHeight),
+                    new Rectangle(textLeft, top, textWidth, TitleBarPx),
                     UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left);
 
                 var maximized = WindowState == FormWindowState.Maximized;
@@ -2587,7 +2652,7 @@ internal static class Program
         public void SetTitle(string title, string subtitle = "", string iconSvg = "")
         {
             Text = title;
-            Invalidate(new Rectangle(0, TitleTop, ClientSize.Width, TitleBarHeight));
+            Invalidate(new Rectangle(0, TitleTop, ClientSize.Width, TitleBarPx));
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -3123,9 +3188,16 @@ internal static class Program
             return bitmap;
         }
 
+        /// <summary>Monitor scale the whole UI is currently drawn at (1 at 96 DPI).</summary>
+        public static float DpiScale { get; set; } = 1f;
+
         public static void DrawIcon(Graphics g, string svg, Color color, Rectangle bounds, int size = 16)
         {
-            var icon = Icon(svg, color, size);
+            // SVG icons are cached per pixel size, so the request is scaled to the
+            // monitor before it is rasterised; otherwise they stay 96-DPI sized
+            // inside rectangles that grew.
+            var scaledSize = Math.Max(1, (int)Math.Round(size * DpiScale));
+            var icon = Icon(svg, color, scaledSize);
             g.DrawImage(icon, bounds.Left + (bounds.Width - icon.Width) / 2,
                 bounds.Top + (bounds.Height - icon.Height) / 2, icon.Width, icon.Height);
         }
@@ -3372,6 +3444,30 @@ internal static class Program
                 return true;
             }
             catch { return false; }
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DrawIconEx(nint hdc, int x, int y, nint icon, int width, int height,
+            uint step, nint flickerFreeBrush, uint flags);
+
+        private const uint DiNormal = 0x0003;
+
+        /// <summary>
+        /// Draws an icon the way Windows does: DrawIconEx picks the best frame out
+        /// of the .ico for the requested size, so it stays sharp at any DPI.
+        /// Icon.ToBitmap() + DrawImage would scale whatever bitmap happens to be
+        /// first in the file.
+        /// </summary>
+        public static void DrawIcon(Graphics graphics, Icon icon, Rectangle bounds)
+        {
+            var hdc = graphics.GetHdc();
+            try
+            {
+                _ = DrawIconEx(hdc, bounds.Left, bounds.Top, icon.Handle,
+                    bounds.Width, bounds.Height, 0, nint.Zero, DiNormal);
+            }
+            finally { graphics.ReleaseHdc(hdc); }
         }
 
         /// <summary>Asks Windows for WM_NCMOUSELEAVE so the caption hover clears.</summary>
@@ -4410,7 +4506,10 @@ internal static class Program
 
     private sealed class UiTabs : Control
     {
-        private const int StripHeight = 44;
+        private int StripHeight => S(44);
+
+        /// <summary>Scales a 96-DPI design value to the current monitor.</summary>
+        private int S(int logical) => Math.Max(1, (int)Math.Round(logical * DeviceDpi / 96.0));
         private readonly List<(string Title, Control Content)> _pages = new();
         private int _selected;
         private int _hover = -1;
@@ -4477,23 +4576,23 @@ internal static class Program
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
-            var top = StripHeight + 8;
-            var rect = new Rectangle(12, top, Math.Max(10, ClientSize.Width - 24), Math.Max(10, ClientSize.Height - top - 12));
+            var top = StripHeight + S(8);
+            var rect = new Rectangle(S(12), top, Math.Max(10, ClientSize.Width - S(24)), Math.Max(10, ClientSize.Height - top - S(12)));
             foreach (var page in _pages)
                 page.Content.Bounds = rect;
         }
 
         private Rectangle TabBounds(int index)
         {
-            var x = 12;
+            var x = S(12);
             using var g = CreateGraphics();
             for (var i = 0; i < _pages.Count; i++)
             {
-                var width = Math.Max(76, TextRenderer.MeasureText(g, _pages[i].Title, UiTheme.FontMedium,
-                    Size.Empty, TextFormatFlags.NoPadding).Width + 32);
-                var rect = new Rectangle(x, 5, width, StripHeight - 12);
+                var width = Math.Max(S(76), TextRenderer.MeasureText(g, _pages[i].Title, UiTheme.FontMedium,
+                    Size.Empty, TextFormatFlags.NoPadding).Width + S(32));
+                var rect = new Rectangle(x, S(5), width, StripHeight - S(12));
                 if (i == index) return rect;
-                x += width + 6;
+                x += width + S(6);
             }
             return Rectangle.Empty;
         }
@@ -4532,13 +4631,13 @@ internal static class Program
                 if (active)
                 {
                     using var underline = new SolidBrush(UiTheme.Text);
-                    g.FillRectangle(underline, rect.Left + 10, rect.Bottom - 2, rect.Width - 20, 2);
+                    g.FillRectangle(underline, rect.Left + S(10), rect.Bottom - S(2), rect.Width - S(20), Math.Max(1, S(2)));
                 }
                 UiTheme.DrawText(g, _pages[i].Title, active ? UiTheme.FontMedium : UiTheme.Font,
                     rect, UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.HorizontalCenter);
             }
             using var line = new Pen(UiTheme.BorderStrong);
-            g.DrawLine(line, 12, StripHeight - 1, ClientSize.Width - 12, StripHeight - 1);
+            g.DrawLine(line, S(12), StripHeight - 1, ClientSize.Width - S(12), StripHeight - 1);
         }
     }
 
@@ -4853,11 +4952,15 @@ internal static class Program
 
         private void LayoutButtons()
         {
-            var bottom = ClientSize.Height - 48;
-            _primary.Location = new Point(ClientSize.Width - _primary.Width - 22, bottom);
+            var bottom = ClientSize.Height - S(48);
+            _primary.Location = new Point(ClientSize.Width - _primary.Width - S(22), bottom);
             if (_secondary is not null)
-                _secondary.Location = new Point(_primary.Left - _secondary.Width - 10, bottom);
+                _secondary.Location = new Point(_primary.Left - _secondary.Width - S(10), bottom);
         }
+
+        // The tree is scaled after the constructor has run, so the offsets above
+        // have to be recomputed with the scaled metrics.
+        protected override void OnDpiScaled() => LayoutButtons();
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
@@ -4885,7 +4988,7 @@ internal static class Program
             if (string.IsNullOrEmpty(svg)) return;
             var color = _icon == UiDialogIcon.Error || _icon == UiDialogIcon.Warning
                 ? UiTheme.Danger : _icon == UiDialogIcon.Success ? UiTheme.Success : UiTheme.Accent;
-            UiTheme.DrawIcon(e.Graphics, svg, color, new Rectangle(24, 66, 30, 30), 26);
+            UiTheme.DrawIcon(e.Graphics, svg, color, new Rectangle(S(24), S(66), S(30), S(30)), 26);
         }
     }
 
