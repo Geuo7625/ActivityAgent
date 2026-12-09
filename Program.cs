@@ -2204,7 +2204,6 @@ internal static class Program
         private const int WmNcCalcSize = 0x0083;
         private const int WmNcMouseMove = 0x00A0;
         private const int WmNcMouseLeave = 0x02A2;
-        private const int WmGetMinMaxInfo = 0x0024;
         private const int HtCaption = 2;
         private const int HtClient = 1;
         private const int HtMinButton = 8;
@@ -2326,6 +2325,22 @@ internal static class Program
             ApplyThemeRecursive(this);
         }
 
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            // The strip is created in OnLoad, so its height is re-asserted here
+            // to keep it in step with the title bar metrics.
+            if (_titleSpacer is not null && _titleSpacer.Height != TitleBarHeight)
+                _titleSpacer.Height = TitleBarHeight;
+        }
+
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            _titleSpacer?.Invalidate();
+            Invalidate(true);
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
@@ -2411,14 +2426,6 @@ internal static class Program
             };
         }
 
-        protected override void SetClientSizeCore(int x, int y)
-        {
-            // WM_NCCALCSIZE reports no non-client area, so the window size and
-            // the client size are the same thing. Letting WinForms add a frame
-            // here would grow every window by the invisible border.
-            Size = new Size(x, y);
-        }
-
         protected override void WndProc(ref Message m)
         {
             switch (m.Msg)
@@ -2426,9 +2433,12 @@ internal static class Program
                 case WmNcCalcSize:
                     if (m.WParam != nint.Zero)
                     {
-                        // Client area == window rect. The native frame is never
-                        // painted, so the acrylic sheet stays uniform from the
-                        // title bar down to the last pixel.
+                        // Client area == window rect, so the native frame is never
+                        // painted and the acrylic sheet stays uniform from the
+                        // title bar down to the last pixel. A maximized window is
+                        // inflated by the frame on every side, so the client is
+                        // pinned to the monitor work area instead.
+                        UiNative.AdjustClientRect(Handle, m.LParam);
                         m.Result = nint.Zero;
                         return;
                     }
@@ -2458,11 +2468,6 @@ internal static class Program
                 case WmNcMouseLeave:
                     SetTitleHover(-1);
                     break;
-
-                case WmGetMinMaxInfo:
-                    base.WndProc(ref m);
-                    UiNative.ApplyWorkAreaMaximizedBounds(Handle, m.LParam);
-                    return;
 
                 case WmMouseMove:
                     SetTitleHover(-1);
@@ -2565,11 +2570,12 @@ internal static class Program
         public TitleBarSpacer()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                     ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer, true);
-            BackColor = Color.Transparent;
+                     ControlStyles.OptimizedDoubleBuffer, true);
+            // Fill with the same black DWM colour key as every other surface.
+            // Painting nothing here left the strip outside the blur, which only
+            // showed once a bright desktop sat behind a maximized window.
+            BackColor = UiTheme.ControlBack;
         }
-
-        protected override void OnPaintBackground(PaintEventArgs e) { }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -2582,9 +2588,6 @@ internal static class Program
             // non-client caption area, so Windows drives dragging, double-click
             // maximize, snap layouts and the caption buttons natively.
             if (m.Msg == 0x0084) { m.Result = (nint)(-1); return; }   // HTTRANSPARENT
-            // Never let the default window background erase the title bar
-            // surface painted by the parent form.
-            if (m.Msg == 0x0014) { m.Result = nint.Zero; return; }    // WM_ERASEBKGND
             base.WndProc(ref m);
         }
     }
@@ -3290,13 +3293,6 @@ internal static class Program
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct NativePoint
-        {
-            public int X;
-            public int Y;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
         private struct NativeRect
         {
             public int Left;
@@ -3306,13 +3302,12 @@ internal static class Program
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct MinMaxInfo
+        private struct NcCalcSizeParams
         {
-            public NativePoint Reserved;
-            public NativePoint MaxSize;
-            public NativePoint MaxPosition;
-            public NativePoint MinTrackSize;
-            public NativePoint MaxTrackSize;
+            public NativeRect Client;
+            public NativeRect Window;
+            public NativeRect OldClient;
+            public nint WindowPos;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -3342,29 +3337,39 @@ internal static class Program
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsZoomed(nint hwnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool TrackMouseEvent(ref TrackMouseEventData data);
 
         /// <summary>
-        /// Keeps a maximized window inside the monitor work area. With a zero
-        /// non-client area Windows would otherwise size the window to the whole
-        /// monitor and the content would slide under the taskbar.
+        /// The client area covers the whole window, so no frame is ever drawn.
+        /// A maximized window is inflated by the frame on all four sides, so
+        /// there the client is pinned to the monitor work area: the title bar
+        /// lands on the top edge and nothing hides under the taskbar.
         /// </summary>
-        public static void ApplyWorkAreaMaximizedBounds(nint hwnd, nint minMaxInfo)
+        public static void AdjustClientRect(nint hwnd, nint ncCalcSizeParams)
         {
             try
             {
-                var info = Marshal.PtrToStructure<MinMaxInfo>(minMaxInfo);
-                var monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
-                if (monitor == nint.Zero)
-                    return;
-                var monitorInfo = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
-                if (!GetMonitorInfo(monitor, ref monitorInfo))
-                    return;
-                info.MaxPosition.X = monitorInfo.Work.Left - monitorInfo.Monitor.Left;
-                info.MaxPosition.Y = monitorInfo.Work.Top - monitorInfo.Monitor.Top;
-                info.MaxSize.X = monitorInfo.Work.Right - monitorInfo.Work.Left;
-                info.MaxSize.Y = monitorInfo.Work.Bottom - monitorInfo.Work.Top;
-                Marshal.StructureToPtr(info, minMaxInfo, false);
+                var parameters = Marshal.PtrToStructure<NcCalcSizeParams>(ncCalcSizeParams);
+                if (IsZoomed(hwnd))
+                {
+                    var monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+                    if (monitor != nint.Zero)
+                    {
+                        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+                        if (GetMonitorInfo(monitor, ref info))
+                        {
+                            parameters.Client = info.Work;
+                            Marshal.StructureToPtr(parameters, ncCalcSizeParams, false);
+                            return;
+                        }
+                    }
+                }
+                parameters.Client = parameters.Window;
+                Marshal.StructureToPtr(parameters, ncCalcSizeParams, false);
             }
             catch { }
         }
@@ -4410,6 +4415,7 @@ internal static class Program
         private int _selected;
         private int _hover = -1;
 
+
         public int SelectedIndex
         {
             get => _selected;
@@ -4810,6 +4816,9 @@ internal static class Program
 
             var label = new UiLabel(message)
             {
+                // AutoSize would discard the wrap width below and stretch the
+                // dialog content past its own edge.
+                AutoSize = false,
                 Bounds = new Rectangle(68, 60, width - 92, Math.Max(56, textHeight + 16))
             };
             Controls.Add(label);
