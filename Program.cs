@@ -2582,13 +2582,13 @@ internal static class Program
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 var top = TitleTop;
-                var textLeft = _windowInset.Left + S(36);
+                var textLeft = _windowInset.Left + S(52);
                 try
                 {
                     var icon = Icon ?? SystemIcons.Application;
                     var iconSize = S(16);
                     UiNative.DrawIcon(g, icon,
-                        new Rectangle(_windowInset.Left + S(12), top + (TitleBarPx - iconSize) / 2, iconSize, iconSize));
+                        new Rectangle(_windowInset.Left + S(16), top + (TitleBarPx - iconSize) / 2, iconSize, iconSize));
                 }
                 catch { /* title text and buttons still render if the icon fails */ }
 
@@ -4903,10 +4903,12 @@ internal static class Program
             _icon = icon;
             var width = 452;
             using var g = CreateGraphics();
+            // Text spans the dialog width minus one margin: there is no separate
+            // body icon any more, the window icon already carries that.
             var textHeight = TextRenderer.MeasureText(g, message, UiTheme.Font,
-                new Size(width - 112, int.MaxValue),
+                new Size(width - 48, int.MaxValue),
                 UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left).Height;
-            ClientSize = new Size(width, 46 + Math.Max(56, textHeight + 16) + 64);
+            ClientSize = new Size(width, S(36) + S(20) + textHeight + S(20) + S(52));
             StartPosition = FormStartPosition.CenterParent;
             MinimizeBox = false;
             MaximizeBox = false;
@@ -4917,7 +4919,7 @@ internal static class Program
                 // AutoSize would discard the wrap width below and stretch the
                 // dialog content past its own edge.
                 AutoSize = false,
-                Bounds = new Rectangle(68, 60, width - 92, Math.Max(56, textHeight + 16))
+                Bounds = new Rectangle(S(24), S(36) + S(20), width - S(48), textHeight + S(4))
             };
             Controls.Add(label);
 
@@ -4985,10 +4987,9 @@ internal static class Program
                 UiDialogIcon.Info => UiIcons.InfoCircle,
                 _ => ""
             };
-            if (string.IsNullOrEmpty(svg)) return;
-            var color = _icon == UiDialogIcon.Error || _icon == UiDialogIcon.Warning
-                ? UiTheme.Danger : _icon == UiDialogIcon.Success ? UiTheme.Success : UiTheme.Accent;
-            UiTheme.DrawIcon(e.Graphics, svg, color, new Rectangle(S(24), S(66), S(30), S(30)), 26);
+            // No second icon in the body: a window carries exactly one, the one
+            // in its title bar.
+            _ = svg;
         }
     }
 
