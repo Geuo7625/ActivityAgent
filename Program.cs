@@ -1712,7 +1712,9 @@ internal static class Program
             ShowInTaskbar = true,
             MinimizeBox = true,
             MinimumSize = new Size(openLogs ? 880 : 800, openLogs ? 620 : 540),
-            Size = new Size(openLogs ? 1080 : 980, openLogs ? 760 : 660)
+            Size = new Size(openLogs ? 1080 : 980, openLogs ? 760 : 660),
+            DesignMinimumSize = new Size(openLogs ? 880 : 800, openLogs ? 620 : 540),
+            DesignSize = new Size(openLogs ? 1080 : 980, openLogs ? 760 : 660)
         };
 
         var tabs = new UiTabs { Dock = DockStyle.Fill };
@@ -2290,6 +2292,11 @@ internal static class Program
         private System.Windows.Forms.Timer? _blurTimer;
         private Padding _windowInset = Padding.Empty;
         private int _titleHover = -1;
+        // Docked children own the mouse on the left/right/bottom border. A
+        // per-child window subclass lets the form's hit test win there without
+        // adding an overlay (which would mask the acrylic) or a global mouse
+        // hook (which was tried and abandoned).
+        private readonly Dictionary<Control, ChildEdgeHook> _childEdgeHooks = new();
 
         public AcrylicSettingsForm()
         {
@@ -2309,11 +2316,13 @@ internal static class Program
             // Every window in the app carries the executable's own icon; child
             // dialogs inherit it instead of falling back to a stock system icon.
             Icon = AppIcon;
-            // The whole UI is authored at 96 DPI in fixed pixels, so the form has
-            // to be scaled by the monitor ratio itself. Dpi (not Font) mode is the
-            // right one: GDI+ already resolves the point sizes per device DPI, so
-            // only the layout rectangles need scaling.
-            AutoScaleMode = AutoScaleMode.Dpi;
+            // The whole UI is authored at 96 DPI in fixed pixels. There is
+            // exactly one conversion: ApplyDpiScale in OnLoad, and the ratio
+            // pass in OnDpiChanged. Leaving WinForms' AutoScaleMode on as well
+            // made a window reopened after a live scale switch scale twice
+            // (980x660 -> ~1531x1031 at 125%). GDI+ resolves point sizes per
+            // device DPI on its own, so only layout rectangles need converting.
+            AutoScaleMode = AutoScaleMode.None;
             AutoScaleDimensions = new SizeF(96F, 96F);
             DoubleBuffered = true;
             ResizeRedraw = true;
@@ -2362,7 +2371,91 @@ internal static class Program
             // Any control added later (for example an inline grid editor) must
             // stay transparent too, otherwise it punches a solid hole in the blur.
             if (e.Control is not null)
+            {
                 ApplyThemeRecursive(e.Control);
+                HookEdgeChildren(e.Control);
+            }
+        }
+
+        /// <summary>
+        /// Subclasses every child HWND so an edge press reaches the form even
+        /// when a docked page or footer covers that edge. No control is added
+        /// and nothing is painted, so the single acrylic surface is untouched.
+        /// </summary>
+        private void HookEdgeChildren(Control child)
+        {
+            if (_childEdgeHooks.ContainsKey(child))
+                return;
+            var hook = new ChildEdgeHook(this, child);
+            _childEdgeHooks.Add(child, hook);
+            if (child.IsHandleCreated)
+                hook.AssignHandle(child.Handle);
+            else
+                child.HandleCreated += (_, _) =>
+                {
+                    if (hook.Handle == nint.Zero && !child.IsDisposed)
+                        hook.AssignHandle(child.Handle);
+                };
+            child.ControlAdded += (_, args) =>
+            {
+                if (args.Control is not null)
+                    HookEdgeChildren(args.Control);
+            };
+            foreach (Control nested in child.Controls)
+                HookEdgeChildren(nested);
+        }
+
+        /// <summary>Resize hit code for a client point, or 0 when it is not an edge.</summary>
+        internal int ResizeEdgeAt(Point clientPoint)
+        {
+            var hit = HitTestClient(clientPoint);
+            return IsResizeEdge(hit) ? hit : 0;
+        }
+
+        internal void StartManualResize(int edge)
+        {
+            if (WindowState != FormWindowState.Normal)
+                return;
+            _resizeEdge = edge;
+            _resizeStart = Bounds;
+            _resizeStartScreen = Cursor.Position;
+            Capture = true;
+        }
+
+        private sealed class ChildEdgeHook : NativeWindow
+        {
+            private readonly AcrylicSettingsForm _form;
+            private readonly Control _child;
+
+            public ChildEdgeHook(AcrylicSettingsForm form, Control child)
+            {
+                _form = form;
+                _child = child;
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (!_form.IsDisposed && _form.WindowState == FormWindowState.Normal)
+                {
+                    // WM_LBUTTONDOWN carries child-client coordinates; convert
+                    // through the child before asking the form for the edge.
+                    // The form then owns the captured mouse loop, which resizes
+                    // both axes of a corner together (Windows' own modal loop
+                    // on a child HWND only moves one axis).
+                    if (m.Msg == WmLButtonDown)
+                    {
+                        var screen = _child.PointToScreen(MessagePoint(m.LParam));
+                        var edge = _form.ResizeEdgeAt(_form.PointToClient(screen));
+                        if (edge != 0)
+                        {
+                            _form.StartManualResize(edge);
+                            m.Result = nint.Zero;
+                            return;
+                        }
+                    }
+                }
+                base.WndProc(ref m);
+            }
         }
 
         private static void ApplyThemeRecursive(Control parent)
@@ -2381,6 +2474,12 @@ internal static class Program
             {
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
                 _blurTimer?.Dispose();
+                foreach (var hook in _childEdgeHooks.Values)
+                {
+                    if (hook.Handle != nint.Zero)
+                        hook.ReleaseHandle();
+                }
+                _childEdgeHooks.Clear();
             }
             base.Dispose(disposing);
         }
@@ -2394,7 +2493,10 @@ internal static class Program
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            // AutoScaleMode is None, so this is the only initial conversion:
+            // every design value below is multiplied by factor exactly once.
             ApplyDpiScale();
+            ApplyDesignBounds();
             FitToWorkArea();
             ApplyThemeRecursive(this);
             UpdateMaximizedPadding();
@@ -2412,11 +2514,11 @@ internal static class Program
         /// </summary>
         protected override void OnDpiChanged(DpiChangedEventArgs e)
         {
-            // WinForms already scales an AutoScaleMode.Dpi window when Windows
-            // changes the monitor DPI. Suppress the hand-written layout hooks
-            // during that pass, then re-run them once with the new device
-            // metrics. Scaling the tree here a second time would shrink it by
-            // the ratio again (125% -> 100% produced 80% of the design size).
+            // AutoScaleMode is None, so WinForms leaves the tree alone here.
+            // Convert from the old factor to the new one: the current bounds are
+            // design * oldFactor, so multiplying by new/old yields design *
+            // newFactor. That is a ratio of two design-based factors, never a
+            // second multiply by DeviceDpi/96 on already-scaled values.
             IsScaling = true;
             try { base.OnDpiChanged(e); }
             finally { IsScaling = false; }
@@ -2424,8 +2526,20 @@ internal static class Program
             var newDpi = e.DeviceDpiNew;
             if (_lastDpi <= 0 || newDpi == _lastDpi)
                 return;
+            var oldDpi = e.DeviceDpiOld > 0 ? e.DeviceDpiOld : _lastDpi;
             _lastDpi = newDpi;
 
+            if (oldDpi != newDpi)
+            {
+                var ratio = (float)newDpi / oldDpi;
+                IsScaling = true;
+                SuspendLayout();
+                try { Scale(new SizeF(ratio, ratio)); }
+                finally { IsScaling = false; }
+                ResumeLayout(true);
+            }
+
+            ApplyDesignBounds();
             FitToWorkArea();
             UpdateMaximizedPadding();
             OnDpiScaled();
@@ -2444,19 +2558,26 @@ internal static class Program
 
         private bool _dpiScaled;
 
-        /// <summary>
-        /// True while the control tree is being scaled. Control.Scale resizes
-        /// every child, which fires the Resize handlers that lay those children
-        /// out by hand; letting them run mid-scale makes them write device-pixel
-        /// bounds that Scale then multiplies a second time. Handlers check this
-        /// and the layout they would have done is repeated after the scale pass.
-        /// </summary>
-        internal static bool IsScaling { get; private set; }
+        // 96-DPI design bounds. WinForms derives outer Size from the scaled
+        // client area plus the current frame metrics, which lands a few pixels
+        // short of design*factor. Keeping the design values here makes the
+        // window and its minimum exact at every scale, and gives DPI changes a
+        // source that is never already scaled.
+        internal Size? DesignSize { get; set; }
+        internal Size? DesignMinimumSize { get; set; }
+
+        private void ApplyDesignBounds()
+        {
+            if (DesignMinimumSize is { } minimum)
+                MinimumSize = new Size(S(minimum.Width), S(minimum.Height));
+            if (DesignSize is { } size)
+                Size = new Size(S(size.Width), S(size.Height));
+        }
 
         /// <summary>
-        /// Scales the whole tree once, by the monitor ratio. Control.Scale walks
-        /// docked and anchored children for us, but it leaves Padding alone, so
-        /// that is corrected here.
+        /// The single 96-DPI-to-device conversion for a newly created window.
+        /// Control.Scale walks docked and anchored children for us; Padding is
+        /// the one metric it leaves alone, so it is corrected explicitly.
         /// </summary>
         private void ApplyDpiScale()
         {
@@ -2479,6 +2600,15 @@ internal static class Program
             }
             ResumeLayout(true);
         }
+
+        /// <summary>
+        /// True while WinForms is scaling the control tree. Scale resizes every
+        /// child, which fires the Resize handlers that lay those children out by
+        /// hand; letting them run mid-scale makes them write device-pixel bounds
+        /// that Scale then multiplies a second time. Handlers check this and the
+        /// same layout is repeated once the scale pass is over.
+        /// </summary>
+        internal static bool IsScaling { get; private set; }
 
         /// <summary>Runs after the tree is scaled, so layout handlers can recompute
         /// their positions with the scaled metrics.</summary>
@@ -2645,33 +2775,52 @@ internal static class Program
         private int HitTestClient(Point point)
         {
             var y = point.Y - TitleTop;
-            if (y >= 0 && y < TitleBarPx)
-            {
-                // Never report HTMINBUTTON / HTMAXBUTTON / HTCLOSE: DWM paints its
-                // own caption-button glyphs and hover fill for those hit codes,
-                // which lands a second set of buttons on top of our own. The
-                // whole strip is a caption, and the buttons are handled below.
-                return HtCaption;
-            }
+            var inCaption = y >= 0 && y < TitleBarPx;
 
             // The frame was removed from the layout, but the window still needs
-            // resize handles; give back the edge/corner codes Windows expects.
+            // resize handles. Their width/height come from the same system
+            // metrics Windows uses for a native sizable frame, resolved at this
+            // window's own DPI. This is hit-testing only: nothing is painted and
+            // nothing is added to the layout, so the surface stays identical.
+            var left = false;
+            var right = false;
+            var top = false;
+            var bottom = false;
             if (WindowState != FormWindowState.Maximized)
             {
-                var edge = Math.Max(2, S(3));
-                var left = point.X < _windowInset.Left + edge;
-                var right = point.X >= ClientSize.Width - _windowInset.Right - edge;
-                var top = point.Y < _windowInset.Top + edge;
-                var bottom = point.Y >= ClientSize.Height - _windowInset.Bottom - edge;
+                var gripX = UiNative.ResizeGripWidth(DeviceDpi);
+                var gripY = UiNative.ResizeGripHeight(DeviceDpi);
+                left = point.X < _windowInset.Left + gripX;
+                right = point.X >= ClientSize.Width - _windowInset.Right - gripX;
+                top = point.Y < _windowInset.Top + gripY;
+                bottom = point.Y >= ClientSize.Height - _windowInset.Bottom - gripY;
+
+                // Corners come first, even over the caption strip: a native
+                // frame puts the diagonal grip outside the caption buttons, and
+                // this is what makes the top corners reachable at all.
                 if (top && left) return HtTopLeft;
                 if (top && right) return HtTopRight;
                 if (bottom && left) return HtBottomLeft;
                 if (bottom && right) return HtBottomRight;
+            }
+
+            // Never report HTMINBUTTON / HTMAXBUTTON / HTCLOSE: DWM paints its
+            // own glyphs and hover fill for those codes on top of ours. Keep the
+            // buttons ahead of the straight edge grips so their full width stays
+            // clickable, exactly as on a system-drawn frame.
+            if (inCaption && CaptionSlotAt(point) >= 0)
+                return HtCaption;
+
+            if (WindowState != FormWindowState.Maximized)
+            {
                 if (left) return HtLeft;
                 if (right) return HtRight;
                 if (top) return HtTop;
                 if (bottom) return HtBottom;
             }
+
+            if (inCaption)
+                return HtCaption;
             return HtClient;
         }
 
@@ -2681,35 +2830,11 @@ internal static class Program
         private Rectangle _resizeStart;
         private Point _resizeStartScreen;
 
-        internal bool IsEdgeResizing => _resizeEdge != 0;
-
-        internal void BeginEdgeResize(int edge)
-        {
-            if (WindowState != FormWindowState.Normal)
-                return;
-            _resizeEdge = edge;
-            _resizeStart = Bounds;
-            _resizeStartScreen = Cursor.Position;
-        }
-
-        internal void TickEdgeResize() => UpdateResize();
-
-        internal void StopEdgeResize()
-        {
-            if (_resizeEdge == 0)
-                return;
-            _resizeEdge = 0;
-        }
-
         /// <summary>
-        /// Invisible bands pinned to the real outer edges of the client area.
-        /// The docked pages cover the interior, so edge mouse presses never
-        /// reach the form; these bands receive them instead. They are anchored
-        /// (not docked) because docking would place them inside Form.Padding,
-        /// i.e. below the title bar and above the footer, not on the window
-        /// border. No BackColor is assigned: painting is suppressed entirely,
-        /// which keeps the acrylic visible and avoids WinForms' transparent
-        /// background exception.
+        /// Applies a manual resize while the form holds mouse capture. Each axis
+        /// is clamped independently to the scaled design minimum, so a corner
+        /// drag can stop on one axis and still move on the other without ever
+        /// producing a negative or content-clipping size.
         /// </summary>
         private void UpdateResize()
         {
@@ -2814,22 +2939,18 @@ internal static class Program
                     // Client messages already carry client coordinates.
                     {
                         var client = MessagePoint(m.LParam);
-                        if (PressCaptionButton(client))
-                        {
-                            m.Result = nint.Zero;
-                            return;
-                        }
-                        // With a zero-width frame Windows never sends the native
-                        // resize messages; DefWindowProc also ignores a replayed
-                        // non-client press on a composited window. Do the sizing
-                        // ourselves while the mouse is captured.
+                        // HitTestClient gives the diagonal grips priority over
+                        // the caption buttons, so test it before the buttons to
+                        // keep the top-right corner resizable.
                         var edge = HitTestClient(client);
                         if (IsResizeEdge(edge))
                         {
-                            _resizeEdge = edge;
-                            _resizeStart = Bounds;
-                            _resizeStartScreen = Cursor.Position;
-                            Capture = true;
+                            StartManualResize(edge);
+                            m.Result = nint.Zero;
+                            return;
+                        }
+                        if (PressCaptionButton(client))
+                        {
                             m.Result = nint.Zero;
                             return;
                         }
@@ -2851,23 +2972,22 @@ internal static class Program
                     break;
 
                 case WmNcLButtonDown:
-                    if (PressCaptionButton(PointToClient(MessagePoint(m.LParam))))
                     {
-                        m.Result = nint.Zero;
-                        return;
-                    }
-                    var ncEdge = HitTestClient(PointToClient(MessagePoint(m.LParam)));
-                    if (IsResizeEdge(ncEdge))
-                    {
-                        _resizeEdge = ncEdge;
-                        _resizeStart = Bounds;
-                        _resizeStartScreen = Cursor.Position;
-                        m.Result = nint.Zero;
-                        // The 6px overlay is gone: the Form must capture the
-                        // mouse itself or moves stop arriving once the pointer
-                        // leaves the window and the resize stalls.
-                        Capture = true;
-                        return;
+                        var client = PointToClient(MessagePoint(m.LParam));
+                        // Same corner priority as the client path: without this,
+                        // the close slot swallowed the top-right resize grip.
+                        var ncEdge = HitTestClient(client);
+                        if (IsResizeEdge(ncEdge))
+                        {
+                            StartManualResize(ncEdge);
+                            m.Result = nint.Zero;
+                            return;
+                        }
+                        if (PressCaptionButton(client))
+                        {
+                            m.Result = nint.Zero;
+                            return;
+                        }
                     }
                     break;
 
@@ -2967,7 +3087,10 @@ internal static class Program
         }
 
         // Segoe Fluent Icons is the font Windows 11 itself draws the caption
-        // glyphs with; Segoe MDL2 Assets is the Windows 10 equivalent.
+        // glyphs with; Segoe MDL2 Assets is the Windows 10 equivalent. The font
+        // is in points, so GDI+ resolves it from the Graphics DPI: 6pt renders
+        // as 8px at 96 DPI, 10px at 120 DPI and 18px at 216 DPI. The glyph stays
+        // legible at 125%/225% without a second, DPI-keyed font cache.
         private static readonly Font CaptionGlyphFont = LoadCaptionGlyphFont();
 
         private static Font LoadCaptionGlyphFont()
@@ -3051,10 +3174,12 @@ internal static class Program
             if (initialEnd < initialStart)
                 initialEnd = initialStart;
 
-            Size = new Size(760, 500); // final client size is set in OnDpiScaled
+            Size = new Size(760, 500); // design size; device size comes from ApplyDesignBounds
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = true;
             MinimumSize = new Size(640, 420);
+            DesignSize = new Size(760, 500);
+            DesignMinimumSize = new Size(640, 420);
             // Real minimize/maximize boxes so Windows drives the native
             // transitions and offers snap layouts on the maximize button.
             MinimizeBox = true;
@@ -3569,6 +3694,10 @@ internal static class Program
         public const int RadiusControl = 9;
         public const int RadiusSmall = 6;
 
+        // DPI handling: every font below is in points, so GDI+ resolves its
+        // pixel size from the Graphics DPI at draw time. They are deliberately
+        // NOT recreated on a scale switch — a GraphicsUnit.Pixel font would be
+        // stale after a DPI change, a point font never is.
         public static readonly Font Font = new("Segoe UI", 9f);
         public static readonly Font FontMedium = new("Segoe UI", 9f, FontStyle.Bold);
         public static readonly Font FontTitle = new("Segoe UI", 12f, FontStyle.Bold);
@@ -3581,6 +3710,10 @@ internal static class Program
         public const TextFormatFlags TextFlags =
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
 
+        // DPI handling: the key carries the *device-pixel* size, which callers
+        // derive from S(g, design) / Scale(design, control). A scale switch
+        // therefore produces a different key and a freshly rasterized bitmap;
+        // no cache entry from the old DPI is ever reused.
         private static readonly Dictionary<(string Svg, int Size, int Color), Bitmap> IconCache = new();
 
         public static Bitmap Icon(string svg, Color color, int size = 16)
@@ -3620,10 +3753,9 @@ internal static class Program
         /// for TextRenderer) has no opaque background on an acrylic window and
         /// renders pale, fringed glyphs; this stays crisp and readable.
         /// </summary>
-        public static void DrawText(Graphics g, string text, Font font, Rectangle bounds, Color color, TextFormatFlags flags)
+        private static StringFormat BuildFormat(TextFormatFlags flags)
         {
-            if (string.IsNullOrEmpty(text)) return;
-            using var format = new StringFormat(StringFormat.GenericTypographic)
+            var format = new StringFormat(StringFormat.GenericTypographic)
             {
                 Alignment = flags.HasFlag(TextFormatFlags.HorizontalCenter) ? StringAlignment.Center
                     : flags.HasFlag(TextFormatFlags.Right) ? StringAlignment.Far
@@ -3636,6 +3768,27 @@ internal static class Program
             };
             if (!flags.HasFlag(TextFormatFlags.WordBreak))
                 format.FormatFlags |= StringFormatFlags.NoWrap;
+            return format;
+        }
+
+        /// <summary>
+        /// Measures with the same GDI+ engine, font and StringFormat that
+        /// DrawText uses. TextRenderer (ClearType) reported a different height,
+        /// which could cut the last line of a long message.
+        /// </summary>
+        public static Size MeasureText(Graphics g, string text, Font font, int width, TextFormatFlags flags)
+        {
+            if (string.IsNullOrEmpty(text))
+                return Size.Empty;
+            using var format = BuildFormat(flags);
+            var size = g.MeasureString(text, font, new SizeF(Math.Max(1, width), 100000f), format);
+            return new Size((int)Math.Ceiling(size.Width), (int)Math.Ceiling(size.Height));
+        }
+
+        public static void DrawText(Graphics g, string text, Font font, Rectangle bounds, Color color, TextFormatFlags flags)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            using var format = BuildFormat(flags);
             var originalHint = g.TextRenderingHint;
             // Smooth, grid-fitted edges. The background behind each control is
             // opaque in dark mode, so anti-aliasing no longer leaves a light box.
@@ -3663,6 +3816,14 @@ internal static class Program
         private const int DwmwaBorderColor = 34;
         private const int DwmwaColorNone = unchecked((int)0xFFFFFFFE);
 
+        // SM_CXSIZEFRAME / SM_CYSIZEFRAME / SM_CXPADDEDBORDER are the exact
+        // metrics Windows uses for a sizable window's grabbable border. Reading
+        // them (instead of a hard-coded 3/6/8 px) keeps the grip identical to
+        // the native frame on every Windows/DPI combination.
+        private const int SmCxSizeFrame = 32;
+        private const int SmCySizeFrame = 33;
+        private const int SmCxPaddedBorder = 92;
+
         [StructLayout(LayoutKind.Sequential)]
         private struct AccentPolicy
         {
@@ -3686,6 +3847,12 @@ internal static class Program
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetWindowCompositionAttribute(nint hwnd, ref WindowCompositionAttributeData data);
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll", EntryPoint = "GetSystemMetricsForDpi")]
+        private static extern int GetSystemMetricsForDpi(int index, uint dpi);
 
         [DllImport("user32.dll")]
         private static extern nint CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
@@ -3734,6 +3901,27 @@ internal static class Program
             }
             catch { return false; }
         }
+
+        private static int SystemMetric(int index, int dpi)
+        {
+            // GetSystemMetrics reports the system-DPI value under PerMonitorV2;
+            // GetSystemMetricsForDpi resolves the same metric at the window's
+            // own DPI. Without this, a 125% window on a 100% system (or vice
+            // versa) gets a grip that is too small or too large. The app targets
+            // Windows 10 19041, so GetSystemMetricsForDpi is always present; the
+            // fallback only guards an unexpected down-level host.
+            if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17134))
+                return GetSystemMetricsForDpi(index, (uint)Math.Max(96, dpi));
+            return GetSystemMetrics(index);
+        }
+
+        /// <summary>Width of the left/right resize grip, in device pixels.</summary>
+        public static int ResizeGripWidth(int dpi) => Math.Max(2,
+            SystemMetric(SmCxSizeFrame, dpi) + SystemMetric(SmCxPaddedBorder, dpi));
+
+        /// <summary>Height of the top/bottom resize grip, in device pixels.</summary>
+        public static int ResizeGripHeight(int dpi) => Math.Max(2,
+            SystemMetric(SmCySizeFrame, dpi) + SystemMetric(SmCxPaddedBorder, dpi));
 
         public static void PrepareWindow(Form form, int radius)
         {
@@ -3975,10 +4163,11 @@ internal static class Program
         {
             if (string.IsNullOrEmpty(Text))
                 return new Size(0, 0);
-            var width = proposedSize.Width > 0 ? proposedSize.Width : int.MaxValue;
-            var size = TextRenderer.MeasureText(Text, EffectiveFont, new Size(width, int.MaxValue),
+            var width = proposedSize.Width > 0 ? proposedSize.Width : 100000;
+            using var g = CreateGraphics();
+            var size = UiTheme.MeasureText(g, Text, EffectiveFont, width,
                 UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left);
-            return new Size(Math.Min(size.Width, width == int.MaxValue ? size.Width : width), size.Height + 2);
+            return new Size(Math.Min(size.Width, width), size.Height + 2);
         }
     }
 
@@ -4018,7 +4207,7 @@ internal static class Program
             var factor = Math.Max(1f, g.DpiX / 96f);
             var textWidth = string.IsNullOrEmpty(Text)
                 ? 0
-                : (int)Math.Round(TextRenderer.MeasureText(g, Text, UiTheme.FontMedium, Size.Empty,
+                : (int)Math.Round(UiTheme.MeasureText(g, Text, UiTheme.FontMedium, 100000,
                     TextFormatFlags.NoPadding).Width / factor);
             var content = (string.IsNullOrEmpty(IconSvg) ? 0 : IconSize + 9) + textWidth;
             Width = Math.Max(64, content + 26);
@@ -4073,7 +4262,7 @@ internal static class Program
             var width = 0;
             if (!string.IsNullOrEmpty(IconSvg)) width += iconSize + gap;
             if (!string.IsNullOrEmpty(Text))
-                width += TextRenderer.MeasureText(g, Text, UiTheme.FontMedium, Size.Empty, TextFormatFlags.NoPadding).Width;
+                width += UiTheme.MeasureText(g, Text, UiTheme.FontMedium, 100000, TextFormatFlags.NoPadding).Width;
             return width;
         }
 
@@ -4128,7 +4317,7 @@ internal static class Program
             var factor = Math.Max(1f, g.DpiX / 96f);
             var textWidth = string.IsNullOrEmpty(Text)
                 ? 0
-                : (int)Math.Round(TextRenderer.MeasureText(g, Text, UiTheme.Font, Size.Empty,
+                : (int)Math.Round(UiTheme.MeasureText(g, Text, UiTheme.Font, 100000,
                     TextFormatFlags.NoPadding).Width / factor);
             Width = 18 + 9 + textWidth + 3;
             Height = 26;
@@ -4177,7 +4366,7 @@ internal static class Program
         public override Size GetPreferredSize(Size proposedSize)
         {
             using var g = CreateGraphics();
-            var textWidth = TextRenderer.MeasureText(g, Text, UiTheme.Font, Size.Empty, TextFormatFlags.NoPadding).Width;
+            var textWidth = UiTheme.MeasureText(g, Text, UiTheme.Font, 100000, TextFormatFlags.NoPadding).Width;
             return new Size(textWidth + UiTheme.S(g, 18) + UiTheme.S(g, 9) + UiTheme.S(g, 3), UiTheme.S(g, 26));
         }
     }
@@ -4254,7 +4443,7 @@ internal static class Program
         private string DisplayText => PasswordChar == ' ' ? _text : new string(PasswordChar, _text.Length);
 
         private int Measure(Graphics g, string value) =>
-            TextRenderer.MeasureText(g, value, UiTheme.Font, Size.Empty, TextFormatFlags.NoPadding).Width;
+            UiTheme.MeasureText(g, value, UiTheme.Font, 100000, TextFormatFlags.NoPadding).Width;
 
         private int CaretFromPoint(Point point)
         {
@@ -5108,8 +5297,8 @@ internal static class Program
             using var g = CreateGraphics();
             for (var i = 0; i < _pages.Count; i++)
             {
-                var width = Math.Max(S(76), TextRenderer.MeasureText(g, _pages[i].Title, UiTheme.FontMedium,
-                    Size.Empty, TextFormatFlags.NoPadding).Width + S(32));
+                var width = Math.Max(S(76), UiTheme.MeasureText(g, _pages[i].Title, UiTheme.FontMedium,
+                    100000, TextFormatFlags.NoPadding).Width + S(32));
                 var rect = new Rectangle(x, S(5), width, StripHeight - S(12));
                 if (i == index) return rect;
                 x += width + S(6);
@@ -5469,13 +5658,17 @@ internal static class Program
             using var g = CreateGraphics();
             var factor = Math.Max(1f, g.DpiX / 96f);
             var textWidth = width - margin * 2;
-            var textHeight = (int)Math.Ceiling(TextRenderer.MeasureText(g, message, UiTheme.Font,
-                new Size((int)Math.Round(textWidth * factor), int.MaxValue),
-                UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left).Height / factor);
+            var textFlags = UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left;
+            var measured = UiTheme.MeasureText(g, message, UiTheme.Font,
+                (int)Math.Round(textWidth * factor), textFlags);
+            // Measured with the exact GDI+ format DrawText uses. Two design
+            // pixels of slack cover grid-fit hinting on the final line.
+            var textHeight = (int)Math.Ceiling(measured.Height / factor) + 2;
             // The button flows directly under the text; nothing reserves extra
             // vertical space, so the dialog hugs its content.
             _designSize = new Size(width, caption + 14 + textHeight + 16 + buttonHeight + 14);
             Size = _designSize;
+            DesignSize = _designSize;
             _buttonTop = caption + 14 + textHeight + 16;
             StartPosition = FormStartPosition.CenterParent;
             MinimizeBox = false;
