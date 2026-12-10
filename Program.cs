@@ -2277,7 +2277,6 @@ internal static class Program
         private const int ScMaximize = 0xF030;
         private const int ScRestore = 0xF120;
         private const int ScClose = 0xF060;
-        private const int ScSize = 0xF000;
         // Design metrics copied from a native Windows 11 caption at 96 DPI so the
         // strip is indistinguishable from a system-drawn one. They are converted
         // to device pixels by S() on every use.
@@ -2684,6 +2683,34 @@ internal static class Program
 
         internal bool IsEdgeResizing => _resizeEdge != 0;
 
+        internal void BeginEdgeResize(int edge)
+        {
+            if (WindowState != FormWindowState.Normal)
+                return;
+            _resizeEdge = edge;
+            _resizeStart = Bounds;
+            _resizeStartScreen = Cursor.Position;
+        }
+
+        internal void TickEdgeResize() => UpdateResize();
+
+        internal void StopEdgeResize()
+        {
+            if (_resizeEdge == 0)
+                return;
+            _resizeEdge = 0;
+        }
+
+        /// <summary>
+        /// Invisible bands pinned to the real outer edges of the client area.
+        /// The docked pages cover the interior, so edge mouse presses never
+        /// reach the form; these bands receive them instead. They are anchored
+        /// (not docked) because docking would place them inside Form.Padding,
+        /// i.e. below the title bar and above the footer, not on the window
+        /// border. No BackColor is assigned: painting is suppressed entirely,
+        /// which keeps the acrylic visible and avoids WinForms' transparent
+        /// background exception.
+        /// </summary>
         private void UpdateResize()
         {
             if (_resizeEdge == 0)
@@ -2792,6 +2819,20 @@ internal static class Program
                             m.Result = nint.Zero;
                             return;
                         }
+                        // With a zero-width frame Windows never sends the native
+                        // resize messages; DefWindowProc also ignores a replayed
+                        // non-client press on a composited window. Do the sizing
+                        // ourselves while the mouse is captured.
+                        var edge = HitTestClient(client);
+                        if (IsResizeEdge(edge))
+                        {
+                            _resizeEdge = edge;
+                            _resizeStart = Bounds;
+                            _resizeStartScreen = Cursor.Position;
+                            Capture = true;
+                            m.Result = nint.Zero;
+                            return;
+                        }
                     }
                     break;
 
@@ -2818,13 +2859,14 @@ internal static class Program
                     var ncEdge = HitTestClient(PointToClient(MessagePoint(m.LParam)));
                     if (IsResizeEdge(ncEdge))
                     {
-                        // Let Windows own the modal sizing loop: it captures the
-                        // mouse and handles movement until the button is released,
-                        // so resizing works even when the pointer leaves the window.
-                        // Windows encodes the resize direction as SC_SIZE + (HT - 2).
-                        var sizeCmd = ScSize + (ncEdge - 2);
-                        _ = UiNative.SendMessage(Handle, SysCommand, (nint)sizeCmd, nint.Zero);
+                        _resizeEdge = ncEdge;
+                        _resizeStart = Bounds;
+                        _resizeStartScreen = Cursor.Position;
                         m.Result = nint.Zero;
+                        // The 6px overlay is gone: the Form must capture the
+                        // mouse itself or moves stop arriving once the pointer
+                        // leaves the window and the resize stalls.
+                        Capture = true;
                         return;
                     }
                     break;
