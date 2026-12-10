@@ -2277,6 +2277,7 @@ internal static class Program
         private const int ScMaximize = 0xF030;
         private const int ScRestore = 0xF120;
         private const int ScClose = 0xF060;
+        private const int ScSize = 0xF000;
         // Design metrics copied from a native Windows 11 caption at 96 DPI so the
         // strip is indistinguishable from a system-drawn one. They are converted
         // to device pixels by S() on every use.
@@ -2323,11 +2324,6 @@ internal static class Program
             Font = UiTheme.Font;
 
             UiNative.PrepareCaptionWindow(this);
-
-            // Thread-scoped mouse hook: edge resizing works even when a docked
-            // child owns the mouse, without adding any overlay window or pixel.
-            _mouseHookProc = MouseHookCallback;
-            _mouseHook = UiNative.SetMouseHook(_mouseHookProc);
 
             _blurTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _blurTimer.Tick += (_, _) =>
@@ -2385,9 +2381,6 @@ internal static class Program
             if (disposing)
             {
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
-                UiNative.UnhookMouse(_mouseHook);
-                _mouseHook = nint.Zero;
-                _mouseHookProc = null;
                 _blurTimer?.Dispose();
             }
             base.Dispose(disposing);
@@ -2686,124 +2679,10 @@ internal static class Program
         private static bool IsResizeEdge(int hit) => hit is >= HtLeft and <= HtBottomRight;
 
         private int _resizeEdge;
-        private nint _mouseHook;
-        private UiNative.MouseHookProc? _mouseHookProc;
         private Rectangle _resizeStart;
         private Point _resizeStartScreen;
 
         internal bool IsEdgeResizing => _resizeEdge != 0;
-
-        internal void BeginEdgeResize(int edge)
-        {
-            if (WindowState != FormWindowState.Normal)
-                return;
-            _resizeEdge = edge;
-            _resizeStart = Bounds;
-            _resizeStartScreen = Cursor.Position;
-        }
-
-        internal void TickEdgeResize() => UpdateResize();
-
-        internal void StopEdgeResize()
-        {
-            if (_resizeEdge == 0)
-                return;
-            _resizeEdge = 0;
-        }
-
-        private int EdgeAtScreen(Point screen)
-        {
-            if (WindowState != FormWindowState.Normal || !Visible)
-                return 0;
-            var point = PointToClient(screen);
-            if (point.X < 0 || point.Y < 0 || point.X >= ClientSize.Width || point.Y >= ClientSize.Height)
-                return 0;
-            if (point.Y >= TitleTop && point.Y < TitleBottom &&
-                point.X >= ClientSize.Width - _windowInset.Right - CaptionStripWidth)
-                return 0;
-
-            var band = Math.Max(4, S(6));
-            var left = point.X <= band;
-            var right = point.X >= ClientSize.Width - _windowInset.Right - band;
-            var top = point.Y <= _windowInset.Top + band;
-            var bottom = point.Y >= ClientSize.Height - _windowInset.Bottom - band;
-
-            if (left && top) return HtTopLeft;
-            if (right && top) return HtTopRight;
-            if (left && bottom) return HtBottomLeft;
-            if (right && bottom) return HtBottomRight;
-            if (left) return HtLeft;
-            if (right) return HtRight;
-            if (top) return HtTop;
-            if (bottom) return HtBottom;
-            return 0;
-        }
-
-        private static Cursor ResizeCursor(int edge) => edge switch
-        {
-            HtLeft or HtRight => Cursors.SizeWE,
-            HtTop or HtBottom => Cursors.SizeNS,
-            HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
-            HtTopRight or HtBottomLeft => Cursors.SizeNESW,
-            _ => Cursors.Default
-        };
-
-        private bool ContainsWindow(nint hwnd)
-        {
-            var control = Control.FromHandle(hwnd);
-            while (control is not null)
-            {
-                if (ReferenceEquals(control, this))
-                    return true;
-                control = control.Parent;
-            }
-            return false;
-        }
-
-        private nint MouseHookCallback(int code, nint wParam, nint lParam)
-        {
-            if (code >= 0 && !IsDisposed && Visible)
-            {
-                var info = Marshal.PtrToStructure<UiNative.MouseHookStruct>(lParam);
-                if (ContainsWindow(info.Hwnd))
-                {
-                    switch ((int)wParam)
-                    {
-                        case WmMouseMove:
-                            if (IsEdgeResizing)
-                            {
-                                UpdateResize();
-                                return 1;
-                            }
-                            var overEdge = EdgeAtScreen(new Point(info.Point.X, info.Point.Y));
-                            if (overEdge != 0)
-                                Cursor.Current = ResizeCursor(overEdge);
-                            break;
-
-                        case WmLButtonDown:
-                            var pressedEdge = EdgeAtScreen(new Point(info.Point.X, info.Point.Y));
-                            if (pressedEdge != 0)
-                            {
-                                BeginEdgeResize(pressedEdge);
-                                UiNative.SetCapture(Handle);
-                                return 1;
-                            }
-                            break;
-
-                        case WmLButtonUp:
-                            if (IsEdgeResizing)
-                            {
-                                StopEdgeResize();
-                                UiNative.ReleaseCapture();
-                                Cursor.Current = Cursors.Default;
-                                return 1;
-                            }
-                            break;
-                    }
-                }
-            }
-            return UiNative.CallNextHookEx(_mouseHook, code, wParam, lParam);
-        }
 
         private void UpdateResize()
         {
@@ -2913,20 +2792,6 @@ internal static class Program
                             m.Result = nint.Zero;
                             return;
                         }
-                        // With a zero-width frame Windows never sends the native
-                        // resize messages; DefWindowProc also ignores a replayed
-                        // non-client press on a composited window. Do the sizing
-                        // ourselves while the mouse is captured.
-                        var edge = HitTestClient(client);
-                        if (IsResizeEdge(edge))
-                        {
-                            _resizeEdge = edge;
-                            _resizeStart = Bounds;
-                            _resizeStartScreen = Cursor.Position;
-                            Capture = true;
-                            m.Result = nint.Zero;
-                            return;
-                        }
                     }
                     break;
 
@@ -2953,9 +2818,12 @@ internal static class Program
                     var ncEdge = HitTestClient(PointToClient(MessagePoint(m.LParam)));
                     if (IsResizeEdge(ncEdge))
                     {
-                        _resizeEdge = ncEdge;
-                        _resizeStart = Bounds;
-                        _resizeStartScreen = Cursor.Position;
+                        // Let Windows own the modal sizing loop: it captures the
+                        // mouse and handles movement until the button is released,
+                        // so resizing works even when the pointer leaves the window.
+                        // Windows encodes the resize direction as SC_SIZE + (HT - 2).
+                        var sizeCmd = ScSize + (ncEdge - 2);
+                        _ = UiNative.SendMessage(Handle, SysCommand, (nint)sizeCmd, nint.Zero);
                         m.Result = nint.Zero;
                         return;
                     }
@@ -3745,51 +3613,6 @@ internal static class Program
     /// <summary>Live DWM backdrop shared by the window and every menu.</summary>
     private static class UiNative
     {
-        private const int WhMouse = 14;
-
-        internal delegate nint MouseHookProc(int code, nint wParam, nint lParam);
-
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct NativeMousePoint
-        {
-            public int X;
-            public int Y;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct MouseHookStruct
-        {
-            public NativeMousePoint Point;
-            public nint Hwnd;
-            public uint HitTestCode;
-            public nint ExtraInfo;
-        }
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern nint SetWindowsHookEx(int idHook, MouseHookProc lpfn, nint hMod, uint threadId);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool UnhookWindowsHookEx(nint hook);
-
-        [DllImport("user32.dll")]
-        internal static extern nint CallNextHookEx(nint hook, int code, nint wParam, nint lParam);
-
-        [DllImport("kernel32.dll")]
-        private static extern uint GetCurrentThreadId();
-
-        [DllImport("user32.dll")]
-        internal static extern nint SetCapture(nint hwnd);
-
-        internal static nint SetMouseHook(MouseHookProc proc) =>
-            SetWindowsHookEx(WhMouse, proc, nint.Zero, GetCurrentThreadId());
-
-        internal static void UnhookMouse(nint hook)
-        {
-            if (hook != nint.Zero)
-                _ = UnhookWindowsHookEx(hook);
-        }
-
         private const int AccentEnableBlurBehind = 3;
         private const int AccentEnableAcrylicBlurBehind = 4;
         private const int WcaAccentPolicy = 19;
