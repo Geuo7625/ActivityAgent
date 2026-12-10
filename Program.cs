@@ -2293,12 +2293,13 @@ internal static class Program
 
         public AcrylicSettingsForm()
         {
-            // A standard overlapped window (WS_CAPTION + WS_THICKFRAME) is what
-            // DWM animates on open/close/minimize/maximize, and what Windows 11
-            // offers snap layouts for. WM_NCCALCSIZE then reports a zero-sized
-            // non-client area, so the native frame is never painted and the one
-            // acrylic surface still covers the title bar and the content alike.
-            FormBorderStyle = FormBorderStyle.Sizable;
+            // A true borderless window is required here. A framed window keeps
+            // WS_THICKFRAME even when WM_NCCALCSIZE reports no non-client area;
+            // DWM reserves that hidden border and leaves a visible ring around
+            // the acrylic surface where the desktop shows through. The caption
+            // and edge resize strips below already provide every interaction a
+            // native frame would, so no frame style is needed.
+            FormBorderStyle = FormBorderStyle.None;
             // No legacy sizing grip in the corner: the window has no native frame
             // for it to belong to.
             SizeGripStyle = SizeGripStyle.Hide;
