@@ -2403,9 +2403,6 @@ internal static class Program
             // Hand-laid-out pages get one final pass with device metrics, after
             // the tree has been scaled and nothing will scale it again.
             LayoutReady?.Invoke(this, EventArgs.Empty);
-            // Strips go on last so they stay above the docked pages/footer in
-            // z-order; otherwise the footer steals bottom/corner presses.
-            AddEdgeResizeStrips();
             _lastDpi = DeviceDpi;
         }
 
@@ -2434,7 +2431,6 @@ internal static class Program
             UpdateMaximizedPadding();
             OnDpiScaled();
             LayoutReady?.Invoke(this, EventArgs.Empty);
-            LayoutEdgeResizeStrips();
             UiNative.ApplyBlur(Handle);
             Invalidate(true);
         }
@@ -2525,7 +2521,6 @@ internal static class Program
         {
             base.OnResize(e);
             UpdateMaximizedPadding();
-            LayoutEdgeResizeStrips();
             Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBottom));
         }
 
@@ -2705,128 +2700,6 @@ internal static class Program
             if (_resizeEdge == 0)
                 return;
             _resizeEdge = 0;
-        }
-
-        /// <summary>
-        /// Invisible bands pinned to the real outer edges of the client area.
-        /// The docked pages cover the interior, so edge mouse presses never
-        /// reach the form; these bands receive them instead. They are anchored
-        /// (not docked) because docking would place them inside Form.Padding,
-        /// i.e. below the title bar and above the footer, not on the window
-        /// border. No BackColor is assigned: painting is suppressed entirely,
-        /// which keeps the acrylic visible and avoids WinForms' transparent
-        /// background exception.
-        /// </summary>
-        private sealed class EdgeResizeStrip : Control
-        {
-            private readonly AcrylicSettingsForm _form;
-            private readonly int _edge;
-
-            public EdgeResizeStrip(AcrylicSettingsForm form, int edge)
-            {
-                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                         ControlStyles.SupportsTransparentBackColor, true);
-                _form = form;
-                _edge = edge;
-                Anchor = edge switch
-                {
-                    HtLeft or HtTopLeft or HtBottomLeft => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left,
-                    HtRight or HtTopRight or HtBottomRight => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right,
-                    HtTop => AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                    _ => AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
-                };
-            }
-
-            /// <summary>Positions the band on the true window edge, after scaling.</summary>
-            public void Place(int width, int height, int band)
-            {
-                switch (_edge)
-                {
-                    case HtLeft: SetBounds(0, band, band, Math.Max(1, height - 2 * band)); break;
-                    case HtRight: SetBounds(width - band, band, band, Math.Max(1, height - 2 * band)); break;
-                    case HtTop: SetBounds(band, 0, Math.Max(1, width - 2 * band), band); break;
-                    case HtBottom: SetBounds(band, height - band, Math.Max(1, width - 2 * band), band); break;
-                    case HtTopLeft: SetBounds(0, 0, band, band); break;
-                    case HtTopRight: SetBounds(width - band, 0, band, band); break;
-                    case HtBottomLeft: SetBounds(0, height - band, band, band); break;
-                    default: SetBounds(width - band, height - band, band, band); break;
-                }
-            }
-
-            protected override void OnPaintBackground(PaintEventArgs e) { }
-            protected override void OnPaint(PaintEventArgs e) { }
-
-            protected override void OnMouseDown(MouseEventArgs e)
-            {
-                base.OnMouseDown(e);
-                if (e.Button != MouseButtons.Left)
-                    return;
-                _form.BeginEdgeResize(_edge);
-                Capture = true;
-            }
-
-            protected override void OnMouseMove(MouseEventArgs e)
-            {
-                base.OnMouseMove(e);
-                if (!_form.IsEdgeResizing)
-                {
-                    Cursor.Current = _edge switch
-                    {
-                        HtLeft or HtRight => Cursors.SizeWE,
-                        HtTop or HtBottom => Cursors.SizeNS,
-                        HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
-                        HtTopRight or HtBottomLeft => Cursors.SizeNESW,
-                        _ => Cursors.Default
-                    };
-                    return;
-                }
-                _form.TickEdgeResize();
-            }
-
-            protected override void OnMouseUp(MouseEventArgs e)
-            {
-                base.OnMouseUp(e);
-                if (!_form.IsEdgeResizing)
-                    return;
-                _form.StopEdgeResize();
-                Cursor.Current = Cursors.Default;
-                if (Capture) Capture = false;
-            }
-
-            protected override void OnMouseLeave(EventArgs e)
-            {
-                base.OnMouseLeave(e);
-                if (!_form.IsEdgeResizing)
-                    Cursor.Current = Cursors.Default;
-            }
-        }
-
-        private static readonly int[] ResizeEdges =
-        {
-            HtTop, HtBottom, HtLeft, HtRight,
-            HtTopLeft, HtTopRight, HtBottomLeft, HtBottomRight
-        };
-
-        private void AddEdgeResizeStrips()
-        {
-            // Controls.Add puts a child at the BOTTOM of the z-order, so each
-            // strip must be raised above the docked pages. Edges first,
-            // corners last: corners end up topmost and win the corner squares.
-            foreach (var edge in ResizeEdges)
-            {
-                var strip = new EdgeResizeStrip(this, edge);
-                Controls.Add(strip);
-                strip.BringToFront();
-            }
-            LayoutEdgeResizeStrips();
-        }
-
-        private void LayoutEdgeResizeStrips()
-        {
-            var band = Math.Max(4, UiTheme.Scale(6, this));
-            foreach (Control control in Controls)
-                if (control is EdgeResizeStrip strip)
-                    strip.Place(ClientSize.Width, ClientSize.Height, band);
         }
 
         private void UpdateResize()
@@ -3794,8 +3667,20 @@ internal static class Program
             public int SizeOfData;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Margins
+        {
+            public int Left;
+            public int Right;
+            public int Top;
+            public int Bottom;
+        }
+
         [DllImport("dwmapi.dll", PreserveSig = true)]
         private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        private static extern int DwmExtendFrameIntoClientArea(nint hwnd, ref Margins margins);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -3820,6 +3705,13 @@ internal static class Program
                 return false;
             try
             {
+                // Extend the DWM frame over the entire surface before applying
+                // the accent policy. On a borderless window the top strip is
+                // otherwise left outside the acrylic backdrop and paints as an
+                // opaque band above the blurred content.
+                var frame = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                _ = DwmExtendFrameIntoClientArea(hwnd, ref frame);
+
                 // One uniform DWM backdrop for the window and both menus.
                 var tint = UiTheme.AcrylicSurface;
                 var gradient = (tint.A << 24) | (tint.B << 16) | (tint.G << 8) | tint.R;
