@@ -2913,9 +2913,11 @@ internal static class Program
 
                 // Repaint from a clean surface every time. Without this the double
                 // buffer keeps the previous frame and every hover re-draws the same
-                // glyph over itself, which reads as a second icon. Clearing to
-                // transparent (not to a colour) keeps the acrylic visible.
-                g.Clear(Color.Transparent);
+                // glyph over itself, which reads as a second icon. On a borderless
+                // window the caption is client area; transparent clears make
+                // WinForms paint it white, so use the same black DWM colour key
+                // as the rest of the acrylic surface.
+                g.Clear(UiTheme.ControlBack);
 
                 var top = TitleTop;
                 var iconSize = S(CaptionIconSize);
