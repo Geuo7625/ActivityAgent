@@ -2324,6 +2324,11 @@ internal static class Program
 
             UiNative.PrepareCaptionWindow(this);
 
+            // Thread-scoped mouse hook: edge resizing works even when a docked
+            // child owns the mouse, without adding any overlay window or pixel.
+            _mouseHookProc = MouseHookCallback;
+            _mouseHook = UiNative.SetMouseHook(_mouseHookProc);
+
             _blurTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _blurTimer.Tick += (_, _) =>
             {
@@ -2380,6 +2385,9 @@ internal static class Program
             if (disposing)
             {
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+                UiNative.UnhookMouse(_mouseHook);
+                _mouseHook = nint.Zero;
+                _mouseHookProc = null;
                 _blurTimer?.Dispose();
             }
             base.Dispose(disposing);
@@ -2402,9 +2410,6 @@ internal static class Program
             // Hand-laid-out pages get one final pass with device metrics, after
             // the tree has been scaled and nothing will scale it again.
             LayoutReady?.Invoke(this, EventArgs.Empty);
-            // Strips go on last so they stay above the docked pages/footer in
-            // z-order; otherwise the footer steals bottom/corner presses.
-            AddEdgeResizeStrips();
             _lastDpi = DeviceDpi;
         }
 
@@ -2433,7 +2438,6 @@ internal static class Program
             UpdateMaximizedPadding();
             OnDpiScaled();
             LayoutReady?.Invoke(this, EventArgs.Empty);
-            LayoutEdgeResizeStrips();
             UiNative.ApplyBlur(Handle);
             Invalidate(true);
         }
@@ -2524,7 +2528,6 @@ internal static class Program
         {
             base.OnResize(e);
             UpdateMaximizedPadding();
-            LayoutEdgeResizeStrips();
             Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBottom));
         }
 
@@ -2683,6 +2686,8 @@ internal static class Program
         private static bool IsResizeEdge(int hit) => hit is >= HtLeft and <= HtBottomRight;
 
         private int _resizeEdge;
+        private nint _mouseHook;
+        private UiNative.MouseHookProc? _mouseHookProc;
         private Rectangle _resizeStart;
         private Point _resizeStartScreen;
 
@@ -2706,136 +2711,98 @@ internal static class Program
             _resizeEdge = 0;
         }
 
-        /// <summary>
-        /// Invisible bands pinned to the real outer edges of the client area.
-        /// The docked pages cover the interior, so edge mouse presses never
-        /// reach the form; these bands receive them instead. They are anchored
-        /// (not docked) because docking would place them inside Form.Padding,
-        /// i.e. below the title bar and above the footer, not on the window
-        /// border. No BackColor is assigned: painting is suppressed entirely,
-        /// which keeps the acrylic visible and avoids WinForms' transparent
-        /// background exception.
-        /// </summary>
-        private sealed class EdgeResizeStrip : Control
+        private int EdgeAtScreen(Point screen)
         {
-            private readonly AcrylicSettingsForm _form;
-            private readonly int _edge;
+            if (WindowState != FormWindowState.Normal || !Visible)
+                return 0;
+            var point = PointToClient(screen);
+            if (point.X < 0 || point.Y < 0 || point.X >= ClientSize.Width || point.Y >= ClientSize.Height)
+                return 0;
+            if (point.Y >= TitleTop && point.Y < TitleBottom &&
+                point.X >= ClientSize.Width - _windowInset.Right - CaptionStripWidth)
+                return 0;
 
-            public EdgeResizeStrip(AcrylicSettingsForm form, int edge)
-            {
-                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                         ControlStyles.SupportsTransparentBackColor, true);
-                _form = form;
-                _edge = edge;
-                Anchor = edge switch
-                {
-                    HtLeft or HtTopLeft or HtBottomLeft => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left,
-                    HtRight or HtTopRight or HtBottomRight => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right,
-                    HtTop => AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                    _ => AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
-                };
-            }
+            var band = Math.Max(4, S(6));
+            var left = point.X <= band;
+            var right = point.X >= ClientSize.Width - _windowInset.Right - band;
+            var top = point.Y <= _windowInset.Top + band;
+            var bottom = point.Y >= ClientSize.Height - _windowInset.Bottom - band;
 
-            /// <summary>Positions the band on the true window edge, after scaling.</summary>
-            public void Place(int width, int height, int band)
-            {
-                switch (_edge)
-                {
-                    case HtLeft: SetBounds(0, band, band, Math.Max(1, height - 2 * band)); break;
-                    case HtRight: SetBounds(width - band, band, band, Math.Max(1, height - 2 * band)); break;
-                    case HtTop: SetBounds(band, 0, Math.Max(1, width - 2 * band), band); break;
-                    case HtBottom: SetBounds(band, height - band, Math.Max(1, width - 2 * band), band); break;
-                    case HtTopLeft: SetBounds(0, 0, band, band); break;
-                    case HtTopRight: SetBounds(width - band, 0, band, band); break;
-                    case HtBottomLeft: SetBounds(0, height - band, band, band); break;
-                    default: SetBounds(width - band, height - band, band, band); break;
-                }
-            }
-
-            protected override void OnPaintBackground(PaintEventArgs e)
-            {
-                // The strip is part of the window surface, not a hole in it.
-                // The black DWM colour key turns into the same live acrylic as
-                // the rest of the form; painting nothing left a visible ring.
-                e.Graphics.Clear(UiTheme.ControlBack);
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                _form.PaintCaptionHoverIn(e.Graphics, Bounds);
-            }
-
-            protected override void OnMouseDown(MouseEventArgs e)
-            {
-                base.OnMouseDown(e);
-                if (e.Button != MouseButtons.Left)
-                    return;
-                _form.BeginEdgeResize(_edge);
-                Capture = true;
-            }
-
-            protected override void OnMouseMove(MouseEventArgs e)
-            {
-                base.OnMouseMove(e);
-                if (!_form.IsEdgeResizing)
-                {
-                    Cursor.Current = _edge switch
-                    {
-                        HtLeft or HtRight => Cursors.SizeWE,
-                        HtTop or HtBottom => Cursors.SizeNS,
-                        HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
-                        HtTopRight or HtBottomLeft => Cursors.SizeNESW,
-                        _ => Cursors.Default
-                    };
-                    return;
-                }
-                _form.TickEdgeResize();
-            }
-
-            protected override void OnMouseUp(MouseEventArgs e)
-            {
-                base.OnMouseUp(e);
-                if (!_form.IsEdgeResizing)
-                    return;
-                _form.StopEdgeResize();
-                Cursor.Current = Cursors.Default;
-                if (Capture) Capture = false;
-            }
-
-            protected override void OnMouseLeave(EventArgs e)
-            {
-                base.OnMouseLeave(e);
-                if (!_form.IsEdgeResizing)
-                    Cursor.Current = Cursors.Default;
-            }
+            if (left && top) return HtTopLeft;
+            if (right && top) return HtTopRight;
+            if (left && bottom) return HtBottomLeft;
+            if (right && bottom) return HtBottomRight;
+            if (left) return HtLeft;
+            if (right) return HtRight;
+            if (top) return HtTop;
+            if (bottom) return HtBottom;
+            return 0;
         }
 
-        private static readonly int[] ResizeEdges =
+        private static Cursor ResizeCursor(int edge) => edge switch
         {
-            HtTop, HtBottom, HtLeft, HtRight,
-            HtTopLeft, HtTopRight, HtBottomLeft, HtBottomRight
+            HtLeft or HtRight => Cursors.SizeWE,
+            HtTop or HtBottom => Cursors.SizeNS,
+            HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
+            HtTopRight or HtBottomLeft => Cursors.SizeNESW,
+            _ => Cursors.Default
         };
 
-        private void AddEdgeResizeStrips()
+        private bool ContainsWindow(nint hwnd)
         {
-            // Controls.Add puts a child at the BOTTOM of the z-order, so each
-            // strip must be raised above the docked pages. Edges first,
-            // corners last: corners end up topmost and win the corner squares.
-            foreach (var edge in ResizeEdges)
+            var control = Control.FromHandle(hwnd);
+            while (control is not null)
             {
-                var strip = new EdgeResizeStrip(this, edge);
-                Controls.Add(strip);
-                strip.BringToFront();
+                if (ReferenceEquals(control, this))
+                    return true;
+                control = control.Parent;
             }
-            LayoutEdgeResizeStrips();
+            return false;
         }
 
-        private void LayoutEdgeResizeStrips()
+        private nint MouseHookCallback(int code, nint wParam, nint lParam)
         {
-            var band = Math.Max(4, UiTheme.Scale(6, this));
-            foreach (Control control in Controls)
-                if (control is EdgeResizeStrip strip)
-                    strip.Place(ClientSize.Width, ClientSize.Height, band);
+            if (code >= 0 && !IsDisposed && Visible)
+            {
+                var info = Marshal.PtrToStructure<UiNative.MouseHookStruct>(lParam);
+                if (ContainsWindow(info.Hwnd))
+                {
+                    switch ((int)wParam)
+                    {
+                        case WmMouseMove:
+                            if (IsEdgeResizing)
+                            {
+                                UpdateResize();
+                                return 1;
+                            }
+                            var overEdge = EdgeAtScreen(new Point(info.Point.X, info.Point.Y));
+                            if (overEdge != 0)
+                                Cursor.Current = ResizeCursor(overEdge);
+                            break;
+
+                        case WmLButtonDown:
+                            var pressedEdge = EdgeAtScreen(new Point(info.Point.X, info.Point.Y));
+                            if (pressedEdge != 0)
+                            {
+                                BeginEdgeResize(pressedEdge);
+                                UiNative.SetCapture(Handle);
+                                return 1;
+                            }
+                            break;
+
+                        case WmLButtonUp:
+                            if (IsEdgeResizing)
+                            {
+                                StopEdgeResize();
+                                UiNative.ReleaseCapture();
+                                Cursor.Current = Cursors.Default;
+                                return 1;
+                            }
+                            break;
+                    }
+                }
+            }
+            return UiNative.CallNextHookEx(_mouseHook, code, wParam, lParam);
         }
 
         private void UpdateResize()
@@ -3039,31 +3006,6 @@ internal static class Program
             }
 
             base.WndProc(ref m);
-        }
-
-        /// <summary>
-        /// Repaints the hovered caption button over an edge resize strip. The
-        /// strip sits above the form, so the form's own hover fill would
-        /// otherwise be hidden in the last few pixels along the edge.
-        /// </summary>
-        internal void PaintCaptionHoverIn(Graphics g, Rectangle stripBounds)
-        {
-            if (_titleHover < 0)
-                return;
-            for (var slot = 0; slot < CaptionSlotCount; slot++)
-            {
-                var kind = CaptionKindForSlot(slot);
-                if (kind != _titleHover)
-                    continue;
-                var overlap = Rectangle.Intersect(CaptionSlotBounds(slot), stripBounds);
-                if (overlap.IsEmpty)
-                    continue;
-                var color = kind == 2 ? Color.FromArgb(196, 43, 28) : UiTheme.CaptionHover;
-                using var brush = new SolidBrush(color);
-                g.FillRectangle(brush, new Rectangle(
-                    overlap.X - stripBounds.X, overlap.Y - stripBounds.Y,
-                    overlap.Width, overlap.Height));
-            }
         }
 
         internal void DrawTitleBar(Graphics g)
@@ -3803,6 +3745,51 @@ internal static class Program
     /// <summary>Live DWM backdrop shared by the window and every menu.</summary>
     private static class UiNative
     {
+        private const int WhMouse = 14;
+
+        internal delegate nint MouseHookProc(int code, nint wParam, nint lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NativeMousePoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MouseHookStruct
+        {
+            public NativeMousePoint Point;
+            public nint Hwnd;
+            public uint HitTestCode;
+            public nint ExtraInfo;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern nint SetWindowsHookEx(int idHook, MouseHookProc lpfn, nint hMod, uint threadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnhookWindowsHookEx(nint hook);
+
+        [DllImport("user32.dll")]
+        internal static extern nint CallNextHookEx(nint hook, int code, nint wParam, nint lParam);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        internal static extern nint SetCapture(nint hwnd);
+
+        internal static nint SetMouseHook(MouseHookProc proc) =>
+            SetWindowsHookEx(WhMouse, proc, nint.Zero, GetCurrentThreadId());
+
+        internal static void UnhookMouse(nint hook)
+        {
+            if (hook != nint.Zero)
+                _ = UnhookWindowsHookEx(hook);
+        }
+
         private const int AccentEnableBlurBehind = 3;
         private const int AccentEnableAcrylicBlurBehind = 4;
         private const int WcaAccentPolicy = 19;
