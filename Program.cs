@@ -252,43 +252,6 @@ internal static class Program
             menu.ShowAtCursor();
         };
 
-        // TEMP-TEST-HOOK (not for commit): lets the test harness open windows
-        // deterministically instead of clicking the tray icon.
-        var testOpen = Environment.GetEnvironmentVariable("ACTIVITYAGENT_TEST_OPEN");
-        if (!string.IsNullOrEmpty(testOpen))
-        {
-            var testTimer = new System.Windows.Forms.Timer { Interval = 400 };
-            testTimer.Tick += (_, _) =>
-            {
-                testTimer.Stop();
-                testTimer.Dispose();
-                if (testOpen == "dialog")
-                    new CustomDateRangeForm(null, null).ShowDialog();
-                else if (testOpen == "menu")
-                    new TrayPopupForm(new List<TrayPopupEntry>
-                    {
-                        TrayPopupEntry.Header("Activity Agent"),
-                        TrayPopupEntry.Separator(),
-                        new("开机时自动启动", MenuIcons.Power, () => { }, IsChecked: true),
-                        new("映射排除与设置…", MenuIcons.Settings, () => { }),
-                        new("更换托盘图标…", MenuIcons.Image, () => { }),
-                        new("恢复默认图标", MenuIcons.Refresh, () => { }),
-                        TrayPopupEntry.Separator(),
-                        new("查看运行日志", MenuIcons.List, () => { }),
-                        TrayPopupEntry.Separator(),
-                        new("退出 Activity Agent", MenuIcons.Logout, () => { }, IsDanger: true)
-                    }).ShowAtCursor();
-                else if (testOpen == "msg")
-                    UiDialog.Show("修改监听模式、端口或 Token 并保存后，程序会自动重启以应用设置。请确认当前没有正在进行的同步任务。",
-                        "Activity Agent", UiDialogIcon.Info);
-                else if (testOpen == "confirm")
-                    UiDialog.Confirm("确定清空所有运行日志和应用切换统计吗？此操作无法撤销。", "清空日志");
-                else
-                    ShowSettingsEditor();
-            };
-            testTimer.Start();
-        }
-
         // NotifyIcon requires a Windows message loop.
         Application.Run();
         trayIcon.Visible = false;
@@ -1825,7 +1788,10 @@ internal static class Program
         // ---- 应用统计 ----
         var appUsagePage = new UiPanel();
         var usageFilterButton = new UiButton("筛选", UiIcons.Filter) { IconSize = 14 };
-        var usageFilterSummary = new UiLabel("时间：全部时间");
+        // AutoSize on a hand-drawn label is measured at device DPI and then
+        // scaled again by the window, so these three get explicit bounds in the
+        // layout pass instead.
+        var usageFilterSummary = new UiLabel("时间：全部时间") { AutoSize = false };
         var usageTabs = new UiTabs();
         var appUsageGrid = CreateLogGrid(
             (nameof(AppUsageSummary.Category), "分类", 27f),
@@ -1842,8 +1808,9 @@ internal static class Program
         void LayoutUsage()
         {
             usageFilterButton.Location = new Point(S(24), S(12));
-            usageFilterSummary.Location = new Point(usageFilterButton.Right + S(12),
-                S(12) + (usageFilterButton.Height - usageFilterSummary.Height) / 2);
+            var summaryX = usageFilterButton.Right + S(12);
+            usageFilterSummary.Bounds = new Rectangle(summaryX, S(12),
+                Math.Max(S(140), appUsagePage.ClientSize.Width - summaryX - S(24)), usageFilterButton.Height);
             usageTabs.Bounds = new Rectangle(S(12), S(52),
                 Math.Max(S(120), appUsagePage.ClientSize.Width - S(24)),
                 Math.Max(S(100), appUsagePage.ClientSize.Height - S(64)));
@@ -1861,7 +1828,10 @@ internal static class Program
             (nameof(ActivityLogRow.Message), "详情", 55f));
         var refreshLogsButton = new UiButton("刷新", UiIcons.ArrowRotateCcw) { IconSize = 14 };
         var clearLogsButton = new UiButton("清空日志", UiIcons.Trash) { Danger = true, IconSize = 14 };
-        var retentionHint = new UiLabel("本机最多保留 20,000 条或最近 90 天记录。应用分类可在“名称映射”中编辑。", muted: true);
+        var retentionHint = new UiLabel("本机最多保留 20,000 条或最近 90 天记录。应用分类可在“名称映射”中编辑。", muted: true)
+        {
+            AutoSize = false
+        };
         logsPage.Controls.Add(eventGrid);
         logsPage.Controls.Add(refreshLogsButton);
         logsPage.Controls.Add(clearLogsButton);
@@ -2288,11 +2258,25 @@ internal static class Program
         private const int WmNcCalcSize = 0x0083;
         private const int WmNcMouseMove = 0x00A0;
         private const int WmNcMouseLeave = 0x02A2;
+        private const int WmLButtonDown = 0x0201;
+        private const int WmLButtonUp = 0x0202;
+        private const int WmNcLButtonDown = 0x00A1;
+        private const int WmNcLButtonUp = 0x00A2;
         private const int HtCaption = 2;
         private const int HtClient = 1;
-        private const int HtMinButton = 8;
-        private const int HtMaxButton = 9;
-        private const int HtClose = 20;
+        private const int HtLeft = 10;
+        private const int HtRight = 11;
+        private const int HtTop = 12;
+        private const int HtTopLeft = 13;
+        private const int HtTopRight = 14;
+        private const int HtBottom = 15;
+        private const int HtBottomLeft = 16;
+        private const int HtBottomRight = 17;
+        private const int SysCommand = 0x0112;
+        private const int ScMinimize = 0xF020;
+        private const int ScMaximize = 0xF030;
+        private const int ScRestore = 0xF120;
+        private const int ScClose = 0xF060;
         // Design metrics copied from a native Windows 11 caption at 96 DPI so the
         // strip is indistinguishable from a system-drawn one. They are converted
         // to device pixels by S() on every use.
@@ -2630,18 +2614,73 @@ internal static class Program
         private int HitTestClient(Point point)
         {
             var y = point.Y - TitleTop;
-            if (y < 0 || y >= TitleBarPx)
-                return HtClient;
-
-            // The caption buttons win over everything else in the strip, exactly
-            // like the native frame: the top-right corner is close, not a grip.
-            return CaptionKindAt(point) switch
+            if (y >= 0 && y < TitleBarPx)
             {
-                0 => HtMinButton,
-                1 => HtMaxButton,
-                2 => HtClose,
-                _ => HtCaption
+                // Never report HTMINBUTTON / HTMAXBUTTON / HTCLOSE: DWM paints its
+                // own caption-button glyphs and hover fill for those hit codes,
+                // which lands a second set of buttons on top of our own. The
+                // whole strip is a caption, and the buttons are handled below.
+                return HtCaption;
+            }
+
+            // The frame was removed from the layout, but the window still needs
+            // resize handles; give back the edge/corner codes Windows expects.
+            if (WindowState != FormWindowState.Maximized)
+            {
+                var edge = Math.Max(2, S(3));
+                var left = point.X < _windowInset.Left + edge;
+                var right = point.X >= ClientSize.Width - _windowInset.Right - edge;
+                var top = point.Y < _windowInset.Top + edge;
+                var bottom = point.Y >= ClientSize.Height - _windowInset.Bottom - edge;
+                if (top && left) return HtTopLeft;
+                if (top && right) return HtTopRight;
+                if (bottom && left) return HtBottomLeft;
+                if (bottom && right) return HtBottomRight;
+                if (left) return HtLeft;
+                if (right) return HtRight;
+                if (top) return HtTop;
+                if (bottom) return HtBottom;
+            }
+            return HtClient;
+        }
+
+        private int _captionPressed = -1;
+
+        private static Point MessagePoint(nint lParam)
+        {
+            var raw = (long)lParam;
+            return new Point(unchecked((short)raw), unchecked((short)(raw >> 16)));
+        }
+
+        /// <summary>Handles a press on one of our own caption buttons.</summary>
+        private bool PressCaptionButton(Point clientPoint)
+        {
+            var kind = CaptionKindAt(clientPoint);
+            if (kind < 0)
+                return false;
+            _captionPressed = kind;
+            SetTitleHover(kind);
+            Capture = true;
+            return true;
+        }
+
+        private void ReleaseCaptionButton(Point clientPoint, bool invoke)
+        {
+            var pressed = _captionPressed;
+            _captionPressed = -1;
+            if (pressed < 0)
+                return;
+            if (Capture) Capture = false;
+            SetTitleHover(-1);
+            if (!invoke || pressed != CaptionKindAt(clientPoint))
+                return;
+            var command = pressed switch
+            {
+                0 => ScMinimize,
+                1 => WindowState == FormWindowState.Maximized ? ScRestore : ScMaximize,
+                _ => ScClose
             };
+            _ = UiNative.SendMessage(Handle, SysCommand, (nint)command, nint.Zero);
         }
 
         protected override void WndProc(ref Message m)
@@ -2661,18 +2700,60 @@ internal static class Program
 
                 case WmNcHitTest:
                 {
-                    var raw = (long)m.LParam;
-                    var screen = new Point(unchecked((short)raw), unchecked((short)(raw >> 16)));
-                    m.Result = (nint)HitTestClient(PointToClient(screen));
+                    m.Result = (nint)HitTestClient(PointToClient(MessagePoint(m.LParam)));
                     return;
                 }
 
-                case WmMouseMove:
-                    // There is no non-client area left, so Windows never sends
-                    // WM_NCMOUSEMOVE; the caption hover comes from the client
-                    // mouse move instead. One code path, one hover state.
+                case WmLButtonDown:
+                    // Client messages already carry client coordinates.
+                    if (PressCaptionButton(MessagePoint(m.LParam)))
+                    {
+                        m.Result = nint.Zero;
+                        return;
+                    }
+                    break;
+
+                case WmLButtonUp:
+                    if (_captionPressed >= 0)
+                    {
+                        ReleaseCaptionButton(MessagePoint(m.LParam), invoke: true);
+                        m.Result = nint.Zero;
+                        return;
+                    }
+                    break;
+
+                case WmNcLButtonDown:
+                    if (PressCaptionButton(PointToClient(MessagePoint(m.LParam))))
+                    {
+                        m.Result = nint.Zero;
+                        return;
+                    }
+                    break;
+
+                case WmNcLButtonUp:
+                    if (_captionPressed >= 0)
+                    {
+                        ReleaseCaptionButton(PointToClient(MessagePoint(m.LParam)), invoke: true);
+                        m.Result = nint.Zero;
+                        return;
+                    }
+                    break;
+
+                case WmNcMouseMove:
+                    // The strip reports HTCAPTION, so Windows sends non-client
+                    // mouse messages here even though there is no frame.
                     _ = UiNative.TrackMouseLeave(Handle);
-                    SetTitleHover(CaptionKindAt(PointToClient(Cursor.Position)));
+                    SetTitleHover(CaptionKindAt(PointToClient(MessagePoint(m.LParam))));
+                    break;
+
+                case WmNcMouseLeave:
+                    SetTitleHover(-1);
+                    break;
+
+                case WmMouseMove:
+                    // Some DWM states still deliver the move as a client message.
+                    _ = UiNative.TrackMouseLeave(Handle);
+                    SetTitleHover(CaptionKindAt(MessagePoint(m.LParam)));
                     break;
             }
 
@@ -2771,7 +2852,9 @@ internal static class Program
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            SetTitleHover(-1);
+            // WM_NCMOUSELEAVE owns the caption hover now; a client leave also
+            // fires when the cursor crosses into the non-client caption strip,
+            // and clearing here would wipe the hover we just set.
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -2810,7 +2893,7 @@ internal static class Program
             if (initialEnd < initialStart)
                 initialEnd = initialStart;
 
-            Size = new Size(760, 500);
+            Size = new Size(760, 500); // final client size is set in OnDpiScaled
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = true;
             MinimumSize = new Size(640, 420);
@@ -2825,7 +2908,7 @@ internal static class Program
             Controls.Add(_selectionHint);
 
             var footer = new UiPanel { Dock = DockStyle.Bottom, Height = 70 };
-            var instructions = new UiLabel("统计范围以本地日期为准", muted: true);
+            var instructions = new UiLabel("统计范围以本地日期为准", muted: true) { AutoSize = false };
             footer.Controls.Add(instructions);
             footer.Controls.Add(_apply);
             footer.Controls.Add(_cancel);
@@ -2834,7 +2917,11 @@ internal static class Program
                 var y = (footer.ClientSize.Height - _apply.Height) / 2;
                 _apply.Location = new Point(footer.ClientSize.Width - _apply.Width - S(22), y);
                 _cancel.Location = new Point(_apply.Left - _cancel.Width - S(10), y);
-                instructions.Location = new Point(S(22), y + S(6));
+                // A transparent label that overlaps a sibling erases what that
+                // sibling painted, so keep the caption inside the free space to
+                // the left of the buttons.
+                instructions.Bounds = new Rectangle(S(22), y + S(6),
+                    Math.Max(S(120), _cancel.Left - S(22) - S(16)), _apply.Height - S(12));
             }
             footer.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutFooter(); };
             _footerLayout = LayoutFooter;
@@ -2860,6 +2947,7 @@ internal static class Program
         // the final device metrics instead of being scaled a second time.
         protected override void OnDpiScaled()
         {
+            Size = new Size(S(760), S(500));
             LayoutContent();
             _footerLayout?.Invoke();
         }
@@ -4845,6 +4933,11 @@ internal static class Program
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
+            // Assigning device-pixel bounds mid-scale would make Control.Scale
+            // multiply them a second time. ApplyDpiScale's final ResumeLayout
+            // and the form's LayoutReady pass both relayout afterwards.
+            if (AcrylicSettingsForm.IsScaling)
+                return;
             var top = StripHeight + S(8);
             var rect = new Rectangle(S(12), top, Math.Max(10, ClientSize.Width - S(24)), Math.Max(10, ClientSize.Height - top - S(12)));
             foreach (var page in _pages)
@@ -5040,6 +5133,16 @@ internal static class Program
             };
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // The handle is created after ShowAtCursor has placed the menu on the
+            // cursor's monitor, so DeviceDpi is now the right one. Recompute the
+            // geometry that was first sized with the primary monitor's DPI.
+            ClientSize = new Size(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
+            Invalidate();
+        }
+
         public void ShowAtCursor()
         {
             var point = Control.MousePosition;
@@ -5176,6 +5279,7 @@ internal static class Program
         private readonly UiButton? _secondary;
         private readonly int _bodyTop;
         private readonly int _buttonTop;
+        private readonly Size _designSize;
 
         // Native message boxes carry a close button and nothing else: a fixed
         // modal dialog has no meaningful minimized or maximized state, and a
@@ -5200,7 +5304,8 @@ internal static class Program
                 UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left).Height / factor);
             // The button flows directly under the text; nothing reserves extra
             // vertical space, so the dialog hugs its content.
-            Size = new Size(width, caption + 14 + textHeight + 16 + buttonHeight + 14);
+            _designSize = new Size(width, caption + 14 + textHeight + 16 + buttonHeight + 14);
+            Size = _designSize;
             _buttonTop = caption + 14 + textHeight + 16;
             StartPosition = FormStartPosition.CenterParent;
             MinimizeBox = false;
@@ -5213,7 +5318,7 @@ internal static class Program
                 // AutoSize would discard the wrap width below and stretch the
                 // dialog content past its own edge.
                 AutoSize = false,
-                Bounds = new Rectangle(margin, _bodyTop, textWidth, textHeight + 2)
+                Bounds = new Rectangle(margin, _bodyTop, textWidth, textHeight + 6)
             };
             Controls.Add(label);
 
@@ -5257,6 +5362,7 @@ internal static class Program
         // have to be recomputed with the scaled metrics.
         protected override void OnDpiScaled()
         {
+            Size = new Size(S(_designSize.Width), S(_designSize.Height));
             LayoutButtons();
         }
 
