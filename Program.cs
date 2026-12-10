@@ -64,6 +64,10 @@ internal static class Program
         // Per-monitor V2: text is rendered at the real device DPI and stays sharp.
         // Must run before any window or handle is created.
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        // Seed text rasterization with the system DPI present at startup. Each
+        // window re-seeds from its own HWND on load and on WM_DPICHANGED; this
+        // initial value only covers fonts requested before the first window.
+        UiTheme.FontDpi = UiNative.GetSystemDpi();
 
         using var singleInstance = new Mutex(true, @"Local\ActivityAgent", out var isFirstInstance);
         if (!isFirstInstance)
@@ -2507,6 +2511,7 @@ internal static class Program
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            UiTheme.FontDpi = EffectiveDpi;
             // AutoScaleMode is None, so this is the only initial conversion:
             // every design value below is multiplied by factor exactly once.
             ApplyDpiScale();
@@ -2532,6 +2537,11 @@ internal static class Program
             IsScaling = true;
             try { base.OnDpiChanged(e); }
             finally { IsScaling = false; }
+
+            // Re-rasterize every text font at the new real DPI. Graphics.DpiX
+            // stays at the process-start value on this OS, so waiting for a
+            // paint with the stale HDC metric would keep the old text size.
+            UiTheme.FontDpi = EffectiveDpi;
 
             var newDpi = e.DeviceDpiNew;
             var changed = _lastDpi <= 0 || newDpi != _lastDpi;
@@ -3142,26 +3152,27 @@ internal static class Program
         }
 
         // Segoe Fluent Icons is the font Windows 11 itself draws the caption
-        // glyphs with; Segoe MDL2 Assets is the Windows 10 equivalent. The font
-        // is in points, so GDI+ resolves it from the Graphics DPI: 6pt renders
-        // as 8px at 96 DPI, 10px at 120 DPI and 18px at 216 DPI. The glyph stays
-        // legible at 125%/225% without a second, DPI-keyed font cache.
-        private static readonly Font CaptionGlyphFont = LoadCaptionGlyphFont();
+        // glyphs with; Segoe MDL2 Assets is the Windows 10 equivalent. Like all
+        // text here it must be a pixel font built at the real DPI: a point font
+        // would be rasterized with the frozen Graphics.DpiX and never grow after
+        // a live scale switch. 6pt at 96 DPI is the 96-DPI design size.
+        private static Font CaptionGlyphFont => LoadCaptionGlyphFont(UiTheme.FontDpi);
 
-        private static Font LoadCaptionGlyphFont()
+        private static Font LoadCaptionGlyphFont(int dpi)
         {
+            const float points = 6f;
             foreach (var name in new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
             {
                 try
                 {
-                    var font = new Font(name, 6f, FontStyle.Regular, GraphicsUnit.Point);
+                    var font = new Font(name, points * dpi / 72f, FontStyle.Regular, GraphicsUnit.Pixel);
                     if (string.Equals(font.Name, name, StringComparison.OrdinalIgnoreCase))
                         return font;
                     font.Dispose();
                 }
                 catch { }
             }
-            return new Font("Segoe UI", 6f);
+            return new Font("Segoe UI", points * dpi / 72f, FontStyle.Regular, GraphicsUnit.Pixel);
         }
 
         private static void DrawTitleGlyph(Graphics g, int kind, Rectangle rect, Color color, bool maximized)
@@ -3382,14 +3393,14 @@ internal static class Program
                 using var hover = new SolidBrush(UiTheme.Hover);
                 FillRoundedRectangle(g, hover, bounds, UiTheme.RadiusSmall);
             }
-            using var pen = new Pen(UiTheme.BorderStrong, Math.Max(1f, g.DpiX / 96f));
+            using var pen = new Pen(UiTheme.BorderStrong, Math.Max(1f, UiTheme.FontDpi / 96f));
             DrawRoundedRectangle(g, pen, bounds, UiTheme.RadiusSmall);
             UiTheme.DrawIcon(g, svg, UiTheme.Text, bounds, 14);
         }
 
         private void DrawMonth(Graphics g, Rectangle bounds, DateTime month)
         {
-            using var borderPen = new Pen(UiTheme.Border, Math.Max(1f, g.DpiX / 96f));
+            using var borderPen = new Pen(UiTheme.Border, Math.Max(1f, UiTheme.FontDpi / 96f));
             DrawRoundedRectangle(g, borderPen, bounds, UiTheme.RadiusCard);
             UiTheme.DrawText(g, month.ToString("yyyy年M月", CultureInfo.CurrentCulture), UiTheme.FontMedium,
                 new Rectangle(bounds.Left + UiTheme.S(g, 8), bounds.Top + UiTheme.S(g, 10),
@@ -3592,7 +3603,7 @@ internal static class Program
             var rowHeight = Math.Max(UiTheme.S(g, 36),
                 Math.Min(UiTheme.S(g, 56), (Height - firstY - UiTheme.S(g, 18)) / topItems.Count));
             var maxSeconds = Math.Max(1L, topItems.Max(x => x.DurationSeconds));
-            using var gridPen = new Pen(UiTheme.Border, Math.Max(1f, g.DpiX / 96f));
+            using var gridPen = new Pen(UiTheme.Border, Math.Max(1f, UiTheme.FontDpi / 96f));
             for (var tick = 0; tick <= 4; tick++)
             {
                 var x = chartLeft + chartWidth * tick / 4;
@@ -3749,18 +3760,52 @@ internal static class Program
         public const int RadiusControl = 9;
         public const int RadiusSmall = 6;
 
-        // DPI handling: every font below is in points, so GDI+ resolves its
-        // pixel size from the Graphics DPI at draw time. They are deliberately
-        // NOT recreated on a scale switch — a GraphicsUnit.Pixel font would be
-        // stale after a DPI change, a point font never is.
-        public static readonly Font Font = new("Segoe UI", 9f);
-        public static readonly Font FontMedium = new("Segoe UI", 9f, FontStyle.Bold);
-        public static readonly Font FontTitle = new("Segoe UI", 12f, FontStyle.Bold);
-        public static readonly Font FontCaption = new("Segoe UI", 8.5f);
-        public static readonly Font FontIcon = new("Segoe UI", 14f);
-        // Windows draws caption text at 9pt; a point size resolves against the
-        // monitor DPI on its own, so the title stays native-sized everywhere.
-        public static readonly Font CaptionFont = new("Segoe UI", 9f);
+        // REAL-DPI FIX. A point font is rasterized by GDI+ using the HDC's
+        // LOGPIXELSX (Graphics.DpiX). On a PerMonitorV2 process Windows does not
+        // update that GDI metric when the display scale changes: after a live
+        // 100<->125 switch Graphics.DpiX still reports the process-start DPI
+        // (verified on a real machine: GetDpiForWindow=120 but Graphics.DpiX=96).
+        // So a static point font never changes size until the whole app restarts.
+        // Every font here is therefore a GraphicsUnit.Pixel font built at the
+        // window's real DPI and cached per DPI. Design sizes stay in points at
+        // 96 DPI; pixel size = points * dpi / 72.
+        private static int _fontDpi = 96;
+        private static readonly Dictionary<(string Name, float Points, FontStyle Style, int Dpi), Font> FontCache = new();
+
+        /// <summary>
+        /// Real DPI used for text rasterization. Set from each window's
+        /// GetDpiForWindow on load and on WM_DPICHANGED. Never derived from
+        /// Graphics.DpiX, which is frozen at process start on this OS.
+        /// </summary>
+        public static int FontDpi
+        {
+            get => _fontDpi;
+            set
+            {
+                if (value <= 0 || value == _fontDpi) return;
+                _fontDpi = value;
+            }
+        }
+
+        private static Font CachedFont(string name, float points, FontStyle style) =>
+            CachedFont(name, points, style, _fontDpi);
+
+        private static Font CachedFont(string name, float points, FontStyle style, int dpi)
+        {
+            var key = (name, points, style, dpi);
+            if (FontCache.TryGetValue(key, out var cached))
+                return cached;
+            var font = new Font(name, points * dpi / 72f, style, GraphicsUnit.Pixel);
+            FontCache[key] = font;
+            return font;
+        }
+
+        public static Font Font => CachedFont("Segoe UI", 9f, FontStyle.Regular);
+        public static Font FontMedium => CachedFont("Segoe UI", 9f, FontStyle.Bold);
+        public static Font FontTitle => CachedFont("Segoe UI", 12f, FontStyle.Bold);
+        public static Font FontCaption => CachedFont("Segoe UI", 8.5f, FontStyle.Regular);
+        public static Font FontIcon => CachedFont("Segoe UI", 14f, FontStyle.Regular);
+        public static Font CaptionFont => CachedFont("Segoe UI", 9f, FontStyle.Regular);
 
         public const TextFormatFlags TextFlags =
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
@@ -3790,7 +3835,7 @@ internal static class Program
         /// its internal rhythm at 125%, 150% or 225% alike.
         /// </summary>
         public static int S(Graphics g, int design) =>
-            Math.Max(1, (int)Math.Round(design * g.DpiX / 96.0));
+            Math.Max(1, (int)Math.Round(design * UiTheme.FontDpi / 96.0));
 
         public static void DrawIcon(Graphics g, string svg, Color color, Rectangle bounds, int size = 16)
         {
@@ -3977,6 +4022,11 @@ internal static class Program
         private static extern int GetDpiForWindow(nint hwnd);
 
         public static int WindowDpi(nint hwnd) => hwnd == nint.Zero ? 0 : GetDpiForWindow(hwnd);
+
+        [DllImport("user32.dll")]
+        private static extern int GetDpiForSystem();
+
+        public static int GetSystemDpi() => GetDpiForSystem();
 
         /// <summary>Width of the left/right resize grip, in device pixels.</summary>
         public static int ResizeGripWidth(int dpi) => Math.Max(2,
@@ -4267,7 +4317,7 @@ internal static class Program
         private void ApplyDesignSize()
         {
             using var g = CreateGraphics();
-            var factor = Math.Max(1f, g.DpiX / 96f);
+            var factor = Math.Max(1f, UiTheme.FontDpi / 96f);
             var textWidth = string.IsNullOrEmpty(Text)
                 ? 0
                 : (int)Math.Round(UiTheme.MeasureText(g, Text, UiTheme.FontMedium, 100000,
@@ -4313,7 +4363,7 @@ internal static class Program
                 UiTheme.DrawText(g, Text, UiTheme.FontMedium, textRect, color, UiTheme.TextFlags);
                 if (Enabled && (_hover || _pressed))
                 {
-                    using var underline = new Pen(color, Math.Max(1f, g.DpiX / 96f));
+                    using var underline = new Pen(color, Math.Max(1f, UiTheme.FontDpi / 96f));
                     var baseline = ClientSize.Height - UiTheme.S(g, 4);
                     g.DrawLine(underline, textRect.Left, baseline, textRect.Right - UiTheme.S(g, 4), baseline);
                 }
@@ -4377,7 +4427,7 @@ internal static class Program
         private void ApplyDesignSize()
         {
             using var g = CreateGraphics();
-            var factor = Math.Max(1f, g.DpiX / 96f);
+            var factor = Math.Max(1f, UiTheme.FontDpi / 96f);
             var textWidth = string.IsNullOrEmpty(Text)
                 ? 0
                 : (int)Math.Round(UiTheme.MeasureText(g, Text, UiTheme.Font, 100000,
@@ -4418,7 +4468,7 @@ internal static class Program
             }
             else
             {
-                using var pen = new Pen(color, Math.Max(1f, g.DpiX / 96f));
+                using var pen = new Pen(color, Math.Max(1f, UiTheme.FontDpi / 96f));
                 DrawRoundedRectangle(g, pen, box, UiTheme.S(g, 5));
             }
             UiTheme.DrawText(g, Text, UiTheme.Font,
@@ -4677,7 +4727,7 @@ internal static class Program
             var x = inset + Measure(g, display[..caretIndex]);
             var caretHeight = UiTheme.S(g, 16);
             var y = Math.Max(UiTheme.S(g, 7), (ClientSize.Height - caretHeight) / 2);
-            using var caret = new Pen(UiTheme.Text, Math.Max(1f, g.DpiX / 96f));
+            using var caret = new Pen(UiTheme.Text, Math.Max(1f, UiTheme.FontDpi / 96f));
             g.DrawLine(caret, x, y, x, y + caretHeight);
         }
     }
@@ -5202,7 +5252,7 @@ internal static class Program
             var header = HeaderPx;
             var rowPx = RowPx;
             var gutter = UiTheme.Scale(12, this);
-            using var headerLine = new Pen(UiTheme.BorderStrong, Math.Max(1f, g.DpiX / 96f));
+            using var headerLine = new Pen(UiTheme.BorderStrong, Math.Max(1f, UiTheme.FontDpi / 96f));
             g.DrawLine(headerLine, gutter, header, ClientSize.Width - gutter, header);
 
             var widths = GetColumnWidths();
@@ -5465,12 +5515,14 @@ internal static class Program
             // The handle is created after ShowAtCursor has placed the menu on the
             // cursor's monitor, so the HWND now reports the right DPI. Recompute
             // the geometry that was first sized with the primary monitor's DPI.
+            UiTheme.FontDpi = UiNative.WindowDpi(Handle);
             ApplyMenuGeometry();
         }
 
         protected override void OnDpiChanged(DpiChangedEventArgs e)
         {
             base.OnDpiChanged(e);
+            UiTheme.FontDpi = UiNative.WindowDpi(Handle);
             // WinForms applies the suggested rectangle in base.OnDpiChanged and a
             // deferred WM_WINDOWPOSCHANGED re-adds the old frame metrics after
             // this returns. Re-assert the design-derived size on the next paint
@@ -5652,7 +5704,7 @@ internal static class Program
             const int caption = 32;
             const int buttonHeight = 34;
             using var g = CreateGraphics();
-            var factor = Math.Max(1f, g.DpiX / 96f);
+            var factor = Math.Max(1f, UiTheme.FontDpi / 96f);
             var textWidth = width - margin * 2;
             var textFlags = UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left;
             var measured = UiTheme.MeasureText(g, message, UiTheme.Font,
@@ -5897,6 +5949,7 @@ internal static class Program
         private void UpdateDpiLayout()
         {
             var dpi = CurrentDpi;
+            UiTheme.FontDpi = dpi;
             var scale = dpi / 96f;
             var desired = new Size(Math.Max(1, (int)Math.Round(MenuWidth * scale)), CalculateHeight(_items, scale));
             // base.OnDpiChanged resizes the window before this runs, so a DPI that
