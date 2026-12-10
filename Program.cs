@@ -2403,7 +2403,42 @@ internal static class Program
             // Hand-laid-out pages get one final pass with device metrics, after
             // the tree has been scaled and nothing will scale it again.
             LayoutReady?.Invoke(this, EventArgs.Empty);
+            // Strips go on last so they stay above the docked pages/footer in
+            // z-order; otherwise the footer steals bottom/corner presses.
+            AddEdgeResizeStrips();
+            _lastDpi = DeviceDpi;
         }
+
+        /// <summary>
+        /// A window moved to a monitor with a different scale must rescale by the
+        /// ratio between the two DPIs, not by DeviceDpi/96 again (the tree was
+        /// already converted at load time).
+        /// </summary>
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            var newDpi = e.DeviceDpiNew;
+            if (_lastDpi <= 0 || newDpi == _lastDpi)
+                return;
+            var ratio = (float)newDpi / _lastDpi;
+            _lastDpi = newDpi;
+
+            IsScaling = true;
+            SuspendLayout();
+            try { Scale(new SizeF(ratio, ratio)); }
+            finally { IsScaling = false; }
+            ResumeLayout(true);
+
+            FitToWorkArea();
+            UpdateMaximizedPadding();
+            OnDpiScaled();
+            LayoutReady?.Invoke(this, EventArgs.Empty);
+            LayoutEdgeResizeStrips();
+            UiNative.ApplyBlur(Handle);
+            Invalidate(true);
+        }
+
+        private int _lastDpi;
 
         /// <summary>Raised once after the DPI scaling pass, for hand-written layouts.</summary>
         public event EventHandler? LayoutReady;
@@ -2489,6 +2524,7 @@ internal static class Program
         {
             base.OnResize(e);
             UpdateMaximizedPadding();
+            LayoutEdgeResizeStrips();
             Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBottom));
         }
 
@@ -2644,6 +2680,192 @@ internal static class Program
             return HtClient;
         }
 
+        private static bool IsResizeEdge(int hit) => hit is >= HtLeft and <= HtBottomRight;
+
+        private int _resizeEdge;
+        private Rectangle _resizeStart;
+        private Point _resizeStartScreen;
+
+        internal bool IsEdgeResizing => _resizeEdge != 0;
+
+        internal void BeginEdgeResize(int edge)
+        {
+            if (WindowState != FormWindowState.Normal)
+                return;
+            _resizeEdge = edge;
+            _resizeStart = Bounds;
+            _resizeStartScreen = Cursor.Position;
+        }
+
+        internal void TickEdgeResize() => UpdateResize();
+
+        internal void StopEdgeResize()
+        {
+            if (_resizeEdge == 0)
+                return;
+            _resizeEdge = 0;
+        }
+
+        /// <summary>
+        /// Invisible bands pinned to the real outer edges of the client area.
+        /// The docked pages cover the interior, so edge mouse presses never
+        /// reach the form; these bands receive them instead. They are anchored
+        /// (not docked) because docking would place them inside Form.Padding,
+        /// i.e. below the title bar and above the footer, not on the window
+        /// border. No BackColor is assigned: painting is suppressed entirely,
+        /// which keeps the acrylic visible and avoids WinForms' transparent
+        /// background exception.
+        /// </summary>
+        private sealed class EdgeResizeStrip : Control
+        {
+            private readonly AcrylicSettingsForm _form;
+            private readonly int _edge;
+
+            public EdgeResizeStrip(AcrylicSettingsForm form, int edge)
+            {
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                         ControlStyles.SupportsTransparentBackColor, true);
+                _form = form;
+                _edge = edge;
+                Anchor = edge switch
+                {
+                    HtLeft or HtTopLeft or HtBottomLeft => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left,
+                    HtRight or HtTopRight or HtBottomRight => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right,
+                    HtTop => AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    _ => AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+                };
+            }
+
+            /// <summary>Positions the band on the true window edge, after scaling.</summary>
+            public void Place(int width, int height, int band)
+            {
+                switch (_edge)
+                {
+                    case HtLeft: SetBounds(0, band, band, Math.Max(1, height - 2 * band)); break;
+                    case HtRight: SetBounds(width - band, band, band, Math.Max(1, height - 2 * band)); break;
+                    case HtTop: SetBounds(band, 0, Math.Max(1, width - 2 * band), band); break;
+                    case HtBottom: SetBounds(band, height - band, Math.Max(1, width - 2 * band), band); break;
+                    case HtTopLeft: SetBounds(0, 0, band, band); break;
+                    case HtTopRight: SetBounds(width - band, 0, band, band); break;
+                    case HtBottomLeft: SetBounds(0, height - band, band, band); break;
+                    default: SetBounds(width - band, height - band, band, band); break;
+                }
+            }
+
+            protected override void OnPaintBackground(PaintEventArgs e) { }
+            protected override void OnPaint(PaintEventArgs e) { }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left)
+                    return;
+                _form.BeginEdgeResize(_edge);
+                Capture = true;
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (!_form.IsEdgeResizing)
+                {
+                    Cursor.Current = _edge switch
+                    {
+                        HtLeft or HtRight => Cursors.SizeWE,
+                        HtTop or HtBottom => Cursors.SizeNS,
+                        HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
+                        HtTopRight or HtBottomLeft => Cursors.SizeNESW,
+                        _ => Cursors.Default
+                    };
+                    return;
+                }
+                _form.TickEdgeResize();
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                if (!_form.IsEdgeResizing)
+                    return;
+                _form.StopEdgeResize();
+                Cursor.Current = Cursors.Default;
+                if (Capture) Capture = false;
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (!_form.IsEdgeResizing)
+                    Cursor.Current = Cursors.Default;
+            }
+        }
+
+        private static readonly int[] ResizeEdges =
+        {
+            HtTop, HtBottom, HtLeft, HtRight,
+            HtTopLeft, HtTopRight, HtBottomLeft, HtBottomRight
+        };
+
+        private void AddEdgeResizeStrips()
+        {
+            // Controls.Add puts a child at the BOTTOM of the z-order, so each
+            // strip must be raised above the docked pages. Edges first,
+            // corners last: corners end up topmost and win the corner squares.
+            foreach (var edge in ResizeEdges)
+            {
+                var strip = new EdgeResizeStrip(this, edge);
+                Controls.Add(strip);
+                strip.BringToFront();
+            }
+            LayoutEdgeResizeStrips();
+        }
+
+        private void LayoutEdgeResizeStrips()
+        {
+            var band = Math.Max(4, UiTheme.Scale(6, this));
+            foreach (Control control in Controls)
+                if (control is EdgeResizeStrip strip)
+                    strip.Place(ClientSize.Width, ClientSize.Height, band);
+        }
+
+        private void UpdateResize()
+        {
+            if (_resizeEdge == 0)
+                return;
+            var dx = Cursor.Position.X - _resizeStartScreen.X;
+            var dy = Cursor.Position.Y - _resizeStartScreen.Y;
+            var bounds = _resizeStart;
+            var minWidth = Math.Max(MinimumSize.Width, S(240));
+            var minHeight = Math.Max(MinimumSize.Height, S(180));
+
+            if (_resizeEdge is HtLeft or HtTopLeft or HtBottomLeft)
+            {
+                var width = bounds.Width - dx;
+                if (width >= minWidth) { bounds.X += dx; bounds.Width = width; }
+            }
+            if (_resizeEdge is HtRight or HtTopRight or HtBottomRight)
+                bounds.Width = Math.Max(minWidth, bounds.Width + dx);
+            if (_resizeEdge is HtTop or HtTopLeft or HtTopRight)
+            {
+                var height = bounds.Height - dy;
+                if (height >= minHeight) { bounds.Y += dy; bounds.Height = height; }
+            }
+            if (_resizeEdge is HtBottom or HtBottomLeft or HtBottomRight)
+                bounds.Height = Math.Max(minHeight, bounds.Height + dy);
+
+            Bounds = bounds;
+            UpdateMaximizedPadding();
+        }
+
+        private bool EndResize()
+        {
+            if (_resizeEdge == 0)
+                return false;
+            _resizeEdge = 0;
+            if (Capture) Capture = false;
+            return true;
+        }
+
         private int _captionPressed = -1;
 
         private static Point MessagePoint(nint lParam)
@@ -2700,20 +2922,43 @@ internal static class Program
 
                 case WmNcHitTest:
                 {
-                    m.Result = (nint)HitTestClient(PointToClient(MessagePoint(m.LParam)));
+                    var hit = HitTestClient(PointToClient(MessagePoint(m.LParam)));
+                    m.Result = (nint)hit;
                     return;
                 }
 
                 case WmLButtonDown:
                     // Client messages already carry client coordinates.
-                    if (PressCaptionButton(MessagePoint(m.LParam)))
                     {
-                        m.Result = nint.Zero;
-                        return;
+                        var client = MessagePoint(m.LParam);
+                        if (PressCaptionButton(client))
+                        {
+                            m.Result = nint.Zero;
+                            return;
+                        }
+                        // With a zero-width frame Windows never sends the native
+                        // resize messages; DefWindowProc also ignores a replayed
+                        // non-client press on a composited window. Do the sizing
+                        // ourselves while the mouse is captured.
+                        var edge = HitTestClient(client);
+                        if (IsResizeEdge(edge))
+                        {
+                            _resizeEdge = edge;
+                            _resizeStart = Bounds;
+                            _resizeStartScreen = Cursor.Position;
+                            Capture = true;
+                            m.Result = nint.Zero;
+                            return;
+                        }
                     }
                     break;
 
                 case WmLButtonUp:
+                    if (EndResize())
+                    {
+                        m.Result = nint.Zero;
+                        return;
+                    }
                     if (_captionPressed >= 0)
                     {
                         ReleaseCaptionButton(MessagePoint(m.LParam), invoke: true);
@@ -2728,9 +2973,23 @@ internal static class Program
                         m.Result = nint.Zero;
                         return;
                     }
+                    var ncEdge = HitTestClient(PointToClient(MessagePoint(m.LParam)));
+                    if (IsResizeEdge(ncEdge))
+                    {
+                        _resizeEdge = ncEdge;
+                        _resizeStart = Bounds;
+                        _resizeStartScreen = Cursor.Position;
+                        m.Result = nint.Zero;
+                        return;
+                    }
                     break;
 
                 case WmNcLButtonUp:
+                    if (EndResize())
+                    {
+                        m.Result = nint.Zero;
+                        return;
+                    }
                     if (_captionPressed >= 0)
                     {
                         ReleaseCaptionButton(PointToClient(MessagePoint(m.LParam)), invoke: true);
@@ -2743,6 +3002,12 @@ internal static class Program
                     // The strip reports HTCAPTION, so Windows sends non-client
                     // mouse messages here even though there is no frame.
                     _ = UiNative.TrackMouseLeave(Handle);
+                    if (_resizeEdge != 0)
+                    {
+                        UpdateResize();
+                        m.Result = nint.Zero;
+                        return;
+                    }
                     SetTitleHover(CaptionKindAt(PointToClient(MessagePoint(m.LParam))));
                     break;
 
@@ -2753,6 +3018,12 @@ internal static class Program
                 case WmMouseMove:
                     // Some DWM states still deliver the move as a client message.
                     _ = UiNative.TrackMouseLeave(Handle);
+                    if (_resizeEdge != 0)
+                    {
+                        UpdateResize();
+                        m.Result = nint.Zero;
+                        return;
+                    }
                     SetTitleHover(CaptionKindAt(MessagePoint(m.LParam)));
                     break;
             }
@@ -2818,14 +3089,14 @@ internal static class Program
             {
                 try
                 {
-                    var font = new Font(name, 10f, FontStyle.Regular, GraphicsUnit.Point);
+                    var font = new Font(name, 6f, FontStyle.Regular, GraphicsUnit.Point);
                     if (string.Equals(font.Name, name, StringComparison.OrdinalIgnoreCase))
                         return font;
                     font.Dispose();
                 }
                 catch { }
             }
-            return new Font("Segoe UI", 10f);
+            return new Font("Segoe UI", 6f);
         }
 
         private static void DrawTitleGlyph(Graphics g, int kind, Rectangle rect, Color color, bool maximized)
@@ -5141,6 +5412,21 @@ internal static class Program
             // geometry that was first sized with the primary monitor's DPI.
             ClientSize = new Size(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
             Invalidate();
+        }
+
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            // A menu left open while the system scale changes must resize its
+            // rows and glyphs immediately: all metrics come from Px(), which
+            // reads the new DeviceDpi, so only the cached ClientSize and the
+            // on-screen position need refreshing.
+            ClientSize = new Size(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
+            var area = Screen.FromControl(this).WorkingArea;
+            var x = Math.Clamp(Left, area.Left + Px(8), Math.Max(area.Left + Px(8), area.Right - Width - Px(8)));
+            var y = Math.Clamp(Top, area.Top + Px(8), Math.Max(area.Top + Px(8), area.Bottom - Height - Px(8)));
+            Location = new Point(x, y);
+            Invalidate(true);
         }
 
         public void ShowAtCursor()
