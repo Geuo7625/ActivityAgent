@@ -2293,13 +2293,12 @@ internal static class Program
 
         public AcrylicSettingsForm()
         {
-            // A dialog frame keeps the DWM caption/acrylic treatment but has no
-            // WS_THICKFRAME. A sizable frame reserves a hidden resize border
-            // even with WM_NCCALCSIZE returning zero, which leaves a ring where
-            // the desktop shows through. A truly borderless window loses the
-            // acrylic on the caption, so FixedDialog is the frame style that
-            // keeps one continuous surface. Resizing is handled below.
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            // A standard overlapped window (WS_CAPTION + WS_THICKFRAME) is what
+            // DWM animates on open/close/minimize/maximize, and what Windows 11
+            // offers snap layouts for. WM_NCCALCSIZE then reports a zero-sized
+            // non-client area, so the native frame is never painted and the one
+            // acrylic surface still covers the title bar and the content alike.
+            FormBorderStyle = FormBorderStyle.Sizable;
             // No legacy sizing grip in the corner: the window has no native frame
             // for it to belong to.
             SizeGripStyle = SizeGripStyle.Hide;
@@ -2914,7 +2913,7 @@ internal static class Program
                 // Repaint from a clean surface every time. Without this the double
                 // buffer keeps the previous frame and every hover re-draws the same
                 // glyph over itself, which reads as a second icon. Clearing to
-                // transparent keeps the acrylic visible under the caption.
+                // transparent (not to a colour) keeps the acrylic visible.
                 g.Clear(Color.Transparent);
 
                 var top = TitleTop;
@@ -3667,20 +3666,8 @@ internal static class Program
             public int SizeOfData;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct Margins
-        {
-            public int Left;
-            public int Right;
-            public int Top;
-            public int Bottom;
-        }
-
         [DllImport("dwmapi.dll", PreserveSig = true)]
         private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
-
-        [DllImport("dwmapi.dll", PreserveSig = true)]
-        private static extern int DwmExtendFrameIntoClientArea(nint hwnd, ref Margins margins);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -3705,13 +3692,6 @@ internal static class Program
                 return false;
             try
             {
-                // Extend the DWM frame over the entire surface before applying
-                // the accent policy. On a borderless window the top strip is
-                // otherwise left outside the acrylic backdrop and paints as an
-                // opaque band above the blurred content.
-                var frame = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-                _ = DwmExtendFrameIntoClientArea(hwnd, ref frame);
-
                 // One uniform DWM backdrop for the window and both menus.
                 var tint = UiTheme.AcrylicSurface;
                 var gradient = (tint.A << 24) | (tint.B << 16) | (tint.G << 8) | tint.R;
