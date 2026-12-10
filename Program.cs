@@ -252,6 +252,43 @@ internal static class Program
             menu.ShowAtCursor();
         };
 
+        // TEMP-TEST-HOOK (not for commit): lets the test harness open windows
+        // deterministically instead of clicking the tray icon.
+        var testOpen = Environment.GetEnvironmentVariable("ACTIVITYAGENT_TEST_OPEN");
+        if (!string.IsNullOrEmpty(testOpen))
+        {
+            var testTimer = new System.Windows.Forms.Timer { Interval = 400 };
+            testTimer.Tick += (_, _) =>
+            {
+                testTimer.Stop();
+                testTimer.Dispose();
+                if (testOpen == "dialog")
+                    new CustomDateRangeForm(null, null).ShowDialog();
+                else if (testOpen == "menu")
+                    new TrayPopupForm(new List<TrayPopupEntry>
+                    {
+                        TrayPopupEntry.Header("Activity Agent"),
+                        TrayPopupEntry.Separator(),
+                        new("开机时自动启动", MenuIcons.Power, () => { }, IsChecked: true),
+                        new("映射排除与设置…", MenuIcons.Settings, () => { }),
+                        new("更换托盘图标…", MenuIcons.Image, () => { }),
+                        new("恢复默认图标", MenuIcons.Refresh, () => { }),
+                        TrayPopupEntry.Separator(),
+                        new("查看运行日志", MenuIcons.List, () => { }),
+                        TrayPopupEntry.Separator(),
+                        new("退出 Activity Agent", MenuIcons.Logout, () => { }, IsDanger: true)
+                    }).ShowAtCursor();
+                else if (testOpen == "msg")
+                    UiDialog.Show("修改监听模式、端口或 Token 并保存后，程序会自动重启以应用设置。请确认当前没有正在进行的同步任务。",
+                        "Activity Agent", UiDialogIcon.Info);
+                else if (testOpen == "confirm")
+                    UiDialog.Confirm("确定清空所有运行日志和应用切换统计吗？此操作无法撤销。", "清空日志");
+                else
+                    ShowSettingsEditor();
+            };
+            testTimer.Start();
+        }
+
         // NotifyIcon requires a Windows message loop.
         Application.Run();
         trayIcon.Visible = false;
@@ -1575,6 +1612,7 @@ internal static class Program
         public Control Content { get; init; } = null!;
         public UiListBox Items { get; init; } = null!;
         public UiInput Input { get; init; } = null!;
+        public Action? Relayout { get; init; }
     }
 
     private static UiListEditor CreateListEditor(string description, IEnumerable<string> values)
@@ -1612,19 +1650,20 @@ internal static class Program
 
         void Relayout()
         {
-            var footerY = root.ClientSize.Height - 56;
-            hint.Bounds = new Rectangle(16, 12, Math.Max(100, root.ClientSize.Width - 32), 44);
-            addButton.Location = new Point(16, footerY + 2);
-            removeButton.Location = new Point(addButton.Right + 10, footerY + 2);
-            input.Bounds = new Rectangle(removeButton.Right + 12, footerY,
-                Math.Max(140, root.ClientSize.Width - removeButton.Right - 28), 34);
-            list.Bounds = new Rectangle(16, 66, Math.Max(100, root.ClientSize.Width - 32),
-                Math.Max(40, footerY - 78));
+            int S(int design) => UiTheme.Scale(design, root);
+            var footerY = root.ClientSize.Height - S(56);
+            hint.Bounds = new Rectangle(S(16), S(12), Math.Max(S(100), root.ClientSize.Width - S(32)), S(44));
+            addButton.Location = new Point(S(16), footerY + S(2));
+            removeButton.Location = new Point(addButton.Right + S(10), footerY + S(2));
+            input.Bounds = new Rectangle(removeButton.Right + S(12), footerY,
+                Math.Max(S(140), root.ClientSize.Width - removeButton.Right - S(28)), S(34));
+            list.Bounds = new Rectangle(S(16), S(66), Math.Max(S(100), root.ClientSize.Width - S(32)),
+                Math.Max(S(40), footerY - S(78)));
         }
-        root.Resize += (_, _) => Relayout();
+        root.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) Relayout(); };
         Relayout();
 
-        return new UiListEditor { Content = root, Items = list, Input = input };
+        return new UiListEditor { Content = root, Items = list, Input = input, Relayout = Relayout };
     }
 
     private static UiGrid CreateLogGrid(params (string Property, string Header, float Weight)[] columns)
@@ -1716,17 +1755,23 @@ internal static class Program
         var tabs = new UiTabs { Dock = DockStyle.Fill };
         form.Controls.Add(tabs);
 
+        // Every page below positions its children by hand, so the design values
+        // go through one DPI conversion and the pages keep the same margins and
+        // gaps at 100%, 125% and 225%.
+        int S(int design) => UiTheme.Scale(design, form);
+
         var saveButton = new UiButton("保存", UiIcons.Check) { Primary = true };
         var cancelButton = new UiButton("取消", UiIcons.XCrossed) { Ghost = true };
         var footer = new UiPanel { Dock = DockStyle.Bottom, Height = 68 };
         footer.Controls.Add(saveButton);
         footer.Controls.Add(cancelButton);
-        footer.Resize += (_, _) =>
+        void LayoutFooter()
         {
             var y = (footer.ClientSize.Height - saveButton.Height) / 2;
-            saveButton.Location = new Point(footer.ClientSize.Width - saveButton.Width - 22, y);
-            cancelButton.Location = new Point(saveButton.Left - cancelButton.Width - 10, y);
-        };
+            saveButton.Location = new Point(footer.ClientSize.Width - saveButton.Width - S(22), y);
+            cancelButton.Location = new Point(saveButton.Left - cancelButton.Width - S(10), y);
+        }
+        footer.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutFooter(); };
         form.Controls.Add(footer);
         form.SetTitle("Activity Agent 设置", "映射 · 监听 · 使用统计");
 
@@ -1758,14 +1803,15 @@ internal static class Program
         mappingPage.Controls.Add(mappingHint);
         void LayoutMapping()
         {
-            var footerY = mappingPage.ClientSize.Height - 54;
-            mappingHint.Bounds = new Rectangle(16, 12, Math.Max(100, mappingPage.ClientSize.Width - 32), 54);
-            addMappingButton.Location = new Point(16, footerY + 2);
-            removeMappingButton.Location = new Point(addMappingButton.Right + 10, footerY + 2);
-            mappingGrid.Bounds = new Rectangle(16, 78,
-                Math.Max(120, mappingPage.ClientSize.Width - 32), Math.Max(40, footerY - 88));
+            var footerY = mappingPage.ClientSize.Height - S(54);
+            mappingHint.Bounds = new Rectangle(S(16), S(12),
+                Math.Max(S(100), mappingPage.ClientSize.Width - S(32)), S(54));
+            addMappingButton.Location = new Point(S(16), footerY + S(2));
+            removeMappingButton.Location = new Point(addMappingButton.Right + S(10), footerY + S(2));
+            mappingGrid.Bounds = new Rectangle(S(16), S(78),
+                Math.Max(S(120), mappingPage.ClientSize.Width - S(32)), Math.Max(S(40), footerY - S(88)));
         }
-        mappingPage.Resize += (_, _) => LayoutMapping();
+        mappingPage.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutMapping(); };
         LayoutMapping();
 
         // ---- 排除列表 ----
@@ -1795,14 +1841,14 @@ internal static class Program
         appUsagePage.Controls.Add(usageTabs);
         void LayoutUsage()
         {
-            usageFilterButton.Location = new Point(24, 12);
-            usageFilterSummary.Location = new Point(usageFilterButton.Right + 12,
-                12 + (usageFilterButton.Height - usageFilterSummary.Height) / 2);
-            usageTabs.Bounds = new Rectangle(12, 52,
-                Math.Max(120, appUsagePage.ClientSize.Width - 24),
-                Math.Max(100, appUsagePage.ClientSize.Height - 64));
+            usageFilterButton.Location = new Point(S(24), S(12));
+            usageFilterSummary.Location = new Point(usageFilterButton.Right + S(12),
+                S(12) + (usageFilterButton.Height - usageFilterSummary.Height) / 2);
+            usageTabs.Bounds = new Rectangle(S(12), S(52),
+                Math.Max(S(120), appUsagePage.ClientSize.Width - S(24)),
+                Math.Max(S(100), appUsagePage.ClientSize.Height - S(64)));
         }
-        appUsagePage.Resize += (_, _) => LayoutUsage();
+        appUsagePage.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutUsage(); };
         LayoutUsage();
 
         // ---- 最近记录 ----
@@ -1822,14 +1868,16 @@ internal static class Program
         logsPage.Controls.Add(retentionHint);
         void LayoutLogs()
         {
-            var y = logsPage.ClientSize.Height - 48;
-            retentionHint.Location = new Point(16, 10);
-            refreshLogsButton.Location = new Point(16, y);
-            clearLogsButton.Location = new Point(refreshLogsButton.Right + 10, y);
-            eventGrid.Bounds = new Rectangle(16, 40,
-                Math.Max(120, logsPage.ClientSize.Width - 32), Math.Max(60, y - 50));
+            var y = logsPage.ClientSize.Height - S(48);
+            retentionHint.Location = new Point(S(16), S(10));
+            retentionHint.Bounds = new Rectangle(S(16), S(10),
+                Math.Max(S(120), logsPage.ClientSize.Width - S(32)), S(24));
+            refreshLogsButton.Location = new Point(S(16), y);
+            clearLogsButton.Location = new Point(refreshLogsButton.Right + S(10), y);
+            eventGrid.Bounds = new Rectangle(S(16), S(40),
+                Math.Max(S(120), logsPage.ClientSize.Width - S(32)), Math.Max(S(60), y - S(50)));
         }
-        logsPage.Resize += (_, _) => LayoutLogs();
+        logsPage.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutLogs(); };
         LayoutLogs();
 
         DateTimeOffset? usageFrom = null;
@@ -1995,6 +2043,12 @@ internal static class Program
             AutoSize = false
         };
 
+        // The label column gets a fixed width: an AutoSize label is as wide as
+        // its text, and a transparent control that overlaps a neighbour erases
+        // whatever that neighbour painted underneath it.
+        foreach (var label in new[] { listenLabel, ipLabel, portLabel, tokenCheckLabel, tokenLabel })
+            label.AutoSize = false;
+
         networkCard.Controls.Add(listenLabel);
         networkCard.Controls.Add(loopbackCheck);
         networkCard.Controls.Add(ipLabel);
@@ -2009,24 +2063,38 @@ internal static class Program
         networkCard.Controls.Add(networkHint);
         void LayoutNetwork()
         {
-            networkCard.Bounds = new Rectangle(16, 12,
-                Math.Max(300, networkPage.ClientSize.Width - 32), Math.Max(340, networkPage.ClientSize.Height - 24));
-            const int labelX = 24;
-            const int valueX = 178;
-            listenLabel.Location = new Point(labelX, 24);
-            loopbackCheck.Location = new Point(valueX, 21);
-            ipLabel.Location = new Point(labelX, 70);
-            ipInput.Bounds = new Rectangle(valueX, 64, Math.Max(160, networkCard.ClientSize.Width - valueX - 40), 34);
-            portLabel.Location = new Point(labelX, 116);
-            portInput.Bounds = new Rectangle(valueX, 110, 150, 34);
-            tokenCheckLabel.Location = new Point(labelX, 162);
-            requireTokenCheck.Location = new Point(valueX, 159);
-            tokenLabel.Location = new Point(labelX, 208);
-            tokenInput.Bounds = new Rectangle(valueX, 202, Math.Max(160, networkCard.ClientSize.Width - valueX - 40), 34);
-            revealToken.Location = new Point(valueX, 246);
-            networkHint.Bounds = new Rectangle(labelX, 288, Math.Max(200, networkCard.ClientSize.Width - 48), 46);
+            networkCard.Bounds = new Rectangle(S(16), S(12),
+                Math.Max(S(300), networkPage.ClientSize.Width - S(32)),
+                Math.Max(S(340), networkPage.ClientSize.Height - S(24)));
+            var labelX = S(24);
+            var valueX = S(288);
+            var rowHeight = S(34);
+            var labelWidth = Math.Max(S(120), valueX - labelX - S(16));
+            int RowY(int index) => S(24 + 46 * index);
+
+            void PlaceLabel(UiLabel label, int index) =>
+                label.Bounds = new Rectangle(labelX, RowY(index) + (rowHeight - S(22)) / 2, labelWidth, S(22));
+
+            void PlaceValue(Control control, int index, int height) =>
+                control.Location = new Point(valueX, RowY(index) + (rowHeight - height) / 2);
+
+            PlaceLabel(listenLabel, 0);
+            PlaceValue(loopbackCheck, 0, loopbackCheck.Height);
+            PlaceLabel(ipLabel, 1);
+            ipInput.Bounds = new Rectangle(valueX, RowY(1),
+                Math.Max(S(160), networkCard.ClientSize.Width - valueX - S(40)), rowHeight);
+            PlaceLabel(portLabel, 2);
+            portInput.Bounds = new Rectangle(valueX, RowY(2), S(180), rowHeight);
+            PlaceLabel(tokenCheckLabel, 3);
+            PlaceValue(requireTokenCheck, 3, requireTokenCheck.Height);
+            PlaceLabel(tokenLabel, 4);
+            tokenInput.Bounds = new Rectangle(valueX, RowY(4),
+                Math.Max(S(160), networkCard.ClientSize.Width - valueX - S(40)), rowHeight);
+            PlaceValue(revealToken, 5, revealToken.Height);
+            networkHint.Bounds = new Rectangle(labelX, RowY(6),
+                Math.Max(S(200), networkCard.ClientSize.Width - S(48)), S(46));
         }
-        networkPage.Resize += (_, _) => LayoutNetwork();
+        networkPage.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutNetwork(); };
         LayoutNetwork();
 
         void UpdateNetworkState()
@@ -2057,6 +2125,18 @@ internal static class Program
         };
         retentionHint.Visible = openLogs;
         if (openLogs) tabs.SelectedIndex = logsIndex;
+
+        // One final layout pass with the device metrics, after the DPI scale.
+        form.LayoutReady += (_, _) =>
+        {
+            LayoutMapping();
+            LayoutUsage();
+            LayoutLogs();
+            LayoutNetwork();
+            LayoutFooter();
+            processEditor.Relayout?.Invoke();
+            classEditor.Relayout?.Invoke();
+        };
 
         cancelButton.Click += (_, _) =>
         {
@@ -2143,8 +2223,7 @@ internal static class Program
 
         using (form)
             form.ShowDialog();
-    }
-    private static string FormatDuration(long seconds)
+    }    private static string FormatDuration(long seconds)
     {
         var duration = TimeSpan.FromSeconds(Math.Max(0, seconds));
         return duration.Days > 0
@@ -2214,9 +2293,16 @@ internal static class Program
         private const int HtMinButton = 8;
         private const int HtMaxButton = 9;
         private const int HtClose = 20;
-        private const int TitleBarHeight = 36;
+        // Design metrics copied from a native Windows 11 caption at 96 DPI so the
+        // strip is indistinguishable from a system-drawn one. They are converted
+        // to device pixels by S() on every use.
+        private const int TitleBarHeight = 32;
         private const int CaptionButtonWidth = 46;
         private const int CaptionButtonHeight = 32;
+        private const int CaptionRightInset = 7;
+        private const int CaptionIconLeft = 13;
+        private const int CaptionIconSize = 16;
+        private const int CaptionIconGap = 7;
 
         private System.Windows.Forms.Timer? _blurTimer;
         private Padding _windowInset = Padding.Empty;
@@ -2330,12 +2416,27 @@ internal static class Program
             ApplyThemeRecursive(this);
             UpdateMaximizedPadding();
             OnDpiScaled();
+            // Hand-laid-out pages get one final pass with device metrics, after
+            // the tree has been scaled and nothing will scale it again.
+            LayoutReady?.Invoke(this, EventArgs.Empty);
         }
+
+        /// <summary>Raised once after the DPI scaling pass, for hand-written layouts.</summary>
+        public event EventHandler? LayoutReady;
 
         /// <summary>Scales a 96-DPI design value to the current monitor.</summary>
         protected int S(int logical) => Math.Max(1, (int)Math.Round(logical * DeviceDpi / 96.0));
 
         private bool _dpiScaled;
+
+        /// <summary>
+        /// True while the control tree is being scaled. Control.Scale resizes
+        /// every child, which fires the Resize handlers that lay those children
+        /// out by hand; letting them run mid-scale makes them write device-pixel
+        /// bounds that Scale then multiplies a second time. Handlers check this
+        /// and the layout they would have done is repeated after the scale pass.
+        /// </summary>
+        internal static bool IsScaling { get; private set; }
 
         /// <summary>
         /// Scales the whole tree once, by the monitor ratio. Control.Scale walks
@@ -2350,10 +2451,17 @@ internal static class Program
             var factor = DeviceDpi / 96f;
             if (Math.Abs(factor - 1f) < 0.01f)
                 return;
-            UiTheme.DpiScale = factor;
+            IsScaling = true;
             SuspendLayout();
-            Scale(new SizeF(factor, factor));
-            Padding = new Padding(S(Padding.Left), S(Padding.Top), S(Padding.Right), S(Padding.Bottom));
+            try
+            {
+                Scale(new SizeF(factor, factor));
+                Padding = new Padding(S(Padding.Left), S(Padding.Top), S(Padding.Right), S(Padding.Bottom));
+            }
+            finally
+            {
+                IsScaling = false;
+            }
             ResumeLayout(true);
         }
 
@@ -2405,6 +2513,9 @@ internal static class Program
 
         /// <summary>Bottom edge of the title strip inside the client area.</summary>
         private int TitleBottom => _windowInset.Top + TitleBarPx;
+
+        /// <summary>Height of the caption strip, for dialogs that lay out by hand.</summary>
+        protected int TitleStripHeight => TitleBarPx;
 
         /// <summary>
         /// Windows sizes a maximized framed window to the work area plus the
@@ -2471,7 +2582,7 @@ internal static class Program
 
         private int CaptionSlotCount => ShowMinMaxButtons ? 3 : 1;
 
-        private int CaptionStripWidth => CaptionSlotCount * CaptionWidthPx;
+        private int CaptionStripWidth => CaptionSlotCount * CaptionWidthPx + S(CaptionRightInset);
 
         private int TitleBarPx => S(TitleBarHeight);
 
@@ -2479,10 +2590,15 @@ internal static class Program
 
         private int CaptionHeightPx => S(CaptionButtonHeight);
 
+        /// <summary>
+        /// One slot per native caption button, flush to the right edge with the
+        /// same inset Windows leaves, and filling the strip from top to bottom
+        /// like the native buttons do.
+        /// </summary>
         private Rectangle CaptionSlotBounds(int slot) =>
-            new(ClientSize.Width - _windowInset.Right - (CaptionSlotCount - slot) * CaptionWidthPx,
-                TitleTop + (TitleBarPx - CaptionHeightPx) / 2,
-                CaptionWidthPx, CaptionHeightPx);
+            new(ClientSize.Width - _windowInset.Right - S(CaptionRightInset) - (CaptionSlotCount - slot) * CaptionWidthPx,
+                TitleTop,
+                CaptionWidthPx, TitleBarPx);
 
         private int CaptionSlotAt(Point point)
         {
@@ -2551,25 +2667,12 @@ internal static class Program
                     return;
                 }
 
-                case WmNcMouseMove:
-                    // Windows reports the hit code with every non-client move,
-                    // which is exactly the caption-button hover state.
-                    _ = UiNative.TrackMouseLeave(Handle);
-                    SetTitleHover((int)m.WParam switch
-                    {
-                        HtMinButton => 0,
-                        HtMaxButton => 1,
-                        HtClose => 2,
-                        _ => -1
-                    });
-                    break;
-
-                case WmNcMouseLeave:
-                    SetTitleHover(-1);
-                    break;
-
                 case WmMouseMove:
-                    SetTitleHover(-1);
+                    // There is no non-client area left, so Windows never sends
+                    // WM_NCMOUSEMOVE; the caption hover comes from the client
+                    // mouse move instead. One code path, one hover state.
+                    _ = UiNative.TrackMouseLeave(Handle);
+                    SetTitleHover(CaptionKindAt(PointToClient(Cursor.Position)));
                     break;
             }
 
@@ -2581,19 +2684,27 @@ internal static class Program
             try
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+
+                // Repaint from a clean surface every time. Without this the double
+                // buffer keeps the previous frame and every hover re-draws the same
+                // glyph over itself, which reads as a second icon. Clearing to
+                // transparent (not to a colour) keeps the acrylic visible.
+                g.Clear(Color.Transparent);
+
                 var top = TitleTop;
-                var textLeft = _windowInset.Left + S(52);
+                var iconSize = S(CaptionIconSize);
+                var iconLeft = _windowInset.Left + S(CaptionIconLeft);
+                var textLeft = iconLeft + iconSize + S(CaptionIconGap);
                 try
                 {
                     var icon = Icon ?? SystemIcons.Application;
-                    var iconSize = S(16);
                     UiNative.DrawIcon(g, icon,
-                        new Rectangle(_windowInset.Left + S(16), top + (TitleBarPx - iconSize) / 2, iconSize, iconSize));
+                        new Rectangle(iconLeft, top + (TitleBarPx - iconSize) / 2, iconSize, iconSize));
                 }
                 catch { /* title text and buttons still render if the icon fails */ }
 
                 var textWidth = Math.Max(S(40), ClientSize.Width - _windowInset.Horizontal - textLeft - CaptionStripWidth - S(8));
-                UiTheme.DrawText(g, Text, UiTheme.Font,
+                UiTheme.DrawText(g, Text, UiTheme.CaptionFont,
                     new Rectangle(textLeft, top, textWidth, TitleBarPx),
                     UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left);
 
@@ -2605,7 +2716,7 @@ internal static class Program
                     var hovered = kind == _titleHover;
                     if (hovered)
                     {
-                        var hoverColor = kind == 2 ? Color.FromArgb(196, 43, 28) : UiTheme.Hover;
+                        var hoverColor = kind == 2 ? Color.FromArgb(196, 43, 28) : UiTheme.CaptionHover;
                         using var hover = new SolidBrush(hoverColor);
                         g.FillRectangle(hover, rect);
                     }
@@ -2644,15 +2755,23 @@ internal static class Program
                 1 => maximized ? "\uE923" : "\uE922", // ChromeRestore / ChromeMaximize
                 _ => "\uE8BB"                         // ChromeClose
             };
-            TextRenderer.DrawText(g, glyph, CaptionGlyphFont, rect, color,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            // GDI+ anti-aliasing instead of ClearType: on an acrylic surface
+            // ClearType has no opaque backdrop to work against and leaves red and
+            // blue fringes that read as a doubled glyph.
+            UiTheme.DrawText(g, glyph, CaptionGlyphFont, rect, color,
+                UiTheme.TextFlags | TextFormatFlags.HorizontalCenter);
         }
 
         public void SetTitle(string title, string subtitle = "", string iconSvg = "")
         {
             Text = title;
             Invalidate(new Rectangle(0, TitleTop, ClientSize.Width, TitleBarPx));
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            SetTitleHover(-1);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -2672,6 +2791,7 @@ internal static class Program
         private readonly UiLabel _selectionHint = new("", muted: true) { AutoSize = false };
         private readonly UiButton _apply = new("应用范围", UiIcons.Check);
         private readonly UiButton _cancel = new("取消", UiIcons.XCrossed) { Ghost = true };
+        private Action? _footerLayout;
 
         public DateTimeOffset Start { get; private set; }
         public DateTimeOffset End { get; private set; }
@@ -2690,7 +2810,7 @@ internal static class Program
             if (initialEnd < initialStart)
                 initialEnd = initialStart;
 
-            ClientSize = new Size(760, 500);
+            Size = new Size(760, 500);
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = true;
             MinimumSize = new Size(640, 420);
@@ -2709,13 +2829,15 @@ internal static class Program
             footer.Controls.Add(instructions);
             footer.Controls.Add(_apply);
             footer.Controls.Add(_cancel);
-            footer.Resize += (_, _) =>
+            void LayoutFooter()
             {
                 var y = (footer.ClientSize.Height - _apply.Height) / 2;
-                _apply.Location = new Point(footer.ClientSize.Width - _apply.Width - 22, y);
-                _cancel.Location = new Point(_apply.Left - _cancel.Width - 10, y);
-                instructions.Location = new Point(22, y + 6);
-            };
+                _apply.Location = new Point(footer.ClientSize.Width - _apply.Width - S(22), y);
+                _cancel.Location = new Point(_apply.Left - _cancel.Width - S(10), y);
+                instructions.Location = new Point(S(22), y + S(6));
+            }
+            footer.Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutFooter(); };
+            _footerLayout = LayoutFooter;
             Controls.Add(footer);
 
             _apply.Click += (_, _) =>
@@ -2730,18 +2852,28 @@ internal static class Program
             };
             _calendar.SelectionChanged += (_, _) => UpdateSelectionHint();
 
-            Resize += (_, _) => LayoutContent();
-            LayoutContent();
+            Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutContent(); };
             UpdateSelectionHint();
+        }
+
+        // Runs after the tree is scaled, so the offsets are computed once against
+        // the final device metrics instead of being scaled a second time.
+        protected override void OnDpiScaled()
+        {
+            LayoutContent();
+            _footerLayout?.Invoke();
         }
 
         private void LayoutContent()
         {
-            // Keep the hint clear of the 36px title strip: the app icon and
-            // title text live there, so y=10 would overlap both.
-            _selectionHint.Bounds = new Rectangle(22, 40, Math.Max(180, ClientSize.Width - 44), 24);
-            _calendar.Bounds = new Rectangle(14, 68,
-                Math.Max(200, ClientSize.Width - 28), Math.Max(100, ClientSize.Height - 150));
+            // Keep the hint clear of the caption strip: the app icon and title
+            // text live there, so a smaller offset would overlap both.
+            _selectionHint.Bounds = new Rectangle(S(22), TitleStripHeight + S(6),
+                Math.Max(S(180), ClientSize.Width - S(44)), S(24));
+            var top = _selectionHint.Bottom + S(8);
+            _calendar.Bounds = new Rectangle(S(14), top,
+                Math.Max(S(200), ClientSize.Width - S(28)),
+                Math.Max(S(100), ClientSize.Height - top - S(84)));
         }
 
         private void UpdateSelectionHint()
@@ -2801,17 +2933,20 @@ internal static class Program
             base.OnPaint(e);
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var leftArrow = new Rectangle(8, 8, 34, 30);
-            var rightArrow = new Rectangle(Width - 42, 8, 34, 30);
+            var arrowSize = UiTheme.S(g, 34);
+            var arrowTop = UiTheme.S(g, 8);
+            var leftArrow = new Rectangle(UiTheme.S(g, 8), arrowTop, arrowSize, UiTheme.S(g, 30));
+            var rightArrow = new Rectangle(Width - arrowSize - UiTheme.S(g, 8), arrowTop, arrowSize, UiTheme.S(g, 30));
             DrawArrow(g, leftArrow, UiIcons.ChevronLeft, _hoverArrow == -1);
             DrawArrow(g, rightArrow, UiIcons.ChevronRight, _hoverArrow == 1);
 
-            const int margin = 52;
-            const int gap = 22;
-            var panelWidth = Math.Max(220, (Width - margin * 2 - gap) / 2);
-            var panelHeight = Math.Max(200, Height - 50);
-            DrawMonth(g, new Rectangle(margin, 46, panelWidth, panelHeight), _firstMonth);
-            DrawMonth(g, new Rectangle(margin + panelWidth + gap, 46, panelWidth, panelHeight), _firstMonth.AddMonths(1));
+            var margin = UiTheme.S(g, 52);
+            var gap = UiTheme.S(g, 22);
+            var top = UiTheme.S(g, 46);
+            var panelWidth = Math.Max(UiTheme.S(g, 220), (Width - margin * 2 - gap) / 2);
+            var panelHeight = Math.Max(UiTheme.S(g, 200), Height - top - UiTheme.S(g, 4));
+            DrawMonth(g, new Rectangle(margin, top, panelWidth, panelHeight), _firstMonth);
+            DrawMonth(g, new Rectangle(margin + panelWidth + gap, top, panelWidth, panelHeight), _firstMonth.AddMonths(1));
         }
 
         private void DrawArrow(Graphics g, Rectangle bounds, string svg, bool hot)
@@ -2821,33 +2956,37 @@ internal static class Program
                 using var hover = new SolidBrush(UiTheme.Hover);
                 FillRoundedRectangle(g, hover, bounds, UiTheme.RadiusSmall);
             }
-            using var pen = new Pen(UiTheme.BorderStrong);
+            using var pen = new Pen(UiTheme.BorderStrong, Math.Max(1f, g.DpiX / 96f));
             DrawRoundedRectangle(g, pen, bounds, UiTheme.RadiusSmall);
             UiTheme.DrawIcon(g, svg, UiTheme.Text, bounds, 14);
         }
 
         private void DrawMonth(Graphics g, Rectangle bounds, DateTime month)
         {
-            using var borderPen = new Pen(UiTheme.Border);
+            using var borderPen = new Pen(UiTheme.Border, Math.Max(1f, g.DpiX / 96f));
             DrawRoundedRectangle(g, borderPen, bounds, UiTheme.RadiusCard);
             UiTheme.DrawText(g, month.ToString("yyyy年M月", CultureInfo.CurrentCulture), UiTheme.FontMedium,
-                new Rectangle(bounds.Left + 8, bounds.Top + 10, bounds.Width - 16, 28), UiTheme.Text,
-                UiTheme.TextFlags | TextFormatFlags.HorizontalCenter);
+                new Rectangle(bounds.Left + UiTheme.S(g, 8), bounds.Top + UiTheme.S(g, 10),
+                    bounds.Width - UiTheme.S(g, 16), UiTheme.S(g, 28)),
+                UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.HorizontalCenter);
 
-            var gridLeft = bounds.Left + 10;
-            var gridWidth = bounds.Width - 20;
+            var gridLeft = bounds.Left + UiTheme.S(g, 10);
+            var gridWidth = bounds.Width - UiTheme.S(g, 20);
             var cellWidth = gridWidth / 7f;
-            var weekTop = bounds.Top + 46;
+            var weekTop = bounds.Top + UiTheme.S(g, 46);
             var weekdays = new[] { "日", "一", "二", "三", "四", "五", "六" };
             for (var i = 0; i < weekdays.Length; i++)
             {
-                var cell = new Rectangle((int)(gridLeft + i * cellWidth), weekTop, (int)Math.Ceiling(cellWidth), 24);
+                var cell = new Rectangle((int)(gridLeft + i * cellWidth), weekTop,
+                    (int)Math.Ceiling(cellWidth), UiTheme.S(g, 24));
                 UiTheme.DrawText(g, weekdays[i], UiTheme.FontCaption, cell, UiTheme.Text,
                     UiTheme.TextFlags | TextFormatFlags.HorizontalCenter);
             }
 
-            var daysTop = weekTop + 28;
-            var rowHeight = Math.Max(30, (bounds.Bottom - daysTop - 10) / 6);
+            var daysTop = weekTop + UiTheme.S(g, 28);
+            var rowHeight = Math.Max(UiTheme.S(g, 30),
+                (bounds.Bottom - daysTop - UiTheme.S(g, 10)) / 6);
+            var marker = UiTheme.S(g, 30);
             var daysInMonth = DateTime.DaysInMonth(month.Year, month.Month);
             var offset = (int)month.DayOfWeek;
             for (var day = 1; day <= daysInMonth; day++)
@@ -2865,15 +3004,17 @@ internal static class Program
                 if (selected)
                 {
                     var shape = endpoint
-                        ? new Rectangle(cell.Left + (cell.Width - 30) / 2, cell.Top + (cell.Height - 30) / 2, 30, 30)
-                        : new Rectangle(cell.Left + 2, cell.Top + 4, cell.Width - 4, cell.Height - 8);
+                        ? new Rectangle(cell.Left + (cell.Width - marker) / 2, cell.Top + (cell.Height - marker) / 2, marker, marker)
+                        : new Rectangle(cell.Left + UiTheme.S(g, 2), cell.Top + UiTheme.S(g, 4),
+                            cell.Width - UiTheme.S(g, 4), cell.Height - UiTheme.S(g, 8));
                     using var fill = new SolidBrush(endpoint ? UiTheme.Accent : UiTheme.AccentSoft);
                     if (endpoint) g.FillEllipse(fill, shape);
                     else FillRoundedRectangle(g, fill, shape, UiTheme.RadiusSmall);
                 }
                 else if (_hoveredDate == date)
                 {
-                    var hover = new Rectangle(cell.Left + (cell.Width - 30) / 2, cell.Top + (cell.Height - 30) / 2, 30, 30);
+                    var hover = new Rectangle(cell.Left + (cell.Width - marker) / 2,
+                        cell.Top + (cell.Height - marker) / 2, marker, marker);
                     using var fill = new SolidBrush(UiTheme.Hover);
                     g.FillEllipse(fill, hover);
                 }
@@ -2887,7 +3028,9 @@ internal static class Program
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            var arrow = e.Y < 44 ? e.X < 46 ? -1 : e.X > Width - 46 ? 1 : 0 : 0;
+            var arrowBand = UiTheme.Scale(44, this);
+            var arrowWidth = UiTheme.Scale(46, this);
+            var arrow = e.Y < arrowBand ? e.X < arrowWidth ? -1 : e.X > Width - arrowWidth ? 1 : 0 : 0;
             var hitDate = HitDate(e.Location);
             if (arrow != _hoverArrow || hitDate != _hoveredDate)
             {
@@ -2909,13 +3052,15 @@ internal static class Program
         {
             base.OnMouseClick(e);
             if (e.Button != MouseButtons.Left) return;
-            if (e.Y < 44 && e.X < 46)
+            var arrowBand = UiTheme.Scale(44, this);
+            var arrowWidth = UiTheme.Scale(46, this);
+            if (e.Y < arrowBand && e.X < arrowWidth)
             {
                 _firstMonth = _firstMonth.AddMonths(-1);
                 Invalidate();
                 return;
             }
-            if (e.Y < 44 && e.X > Width - 46)
+            if (e.Y < arrowBand && e.X > Width - arrowWidth)
             {
                 _firstMonth = _firstMonth.AddMonths(1);
                 Invalidate();
@@ -2939,23 +3084,25 @@ internal static class Program
 
         private DateTime? HitDate(Point point)
         {
-            const int margin = 52;
-            const int gap = 22;
-            var panelWidth = Math.Max(220, (Width - margin * 2 - gap) / 2);
-            var panelHeight = Math.Max(200, Height - 50);
+            var margin = UiTheme.Scale(52, this);
+            var gap = UiTheme.Scale(22, this);
+            var top = UiTheme.Scale(46, this);
+            var panelWidth = Math.Max(UiTheme.Scale(220, this), (Width - margin * 2 - gap) / 2);
+            var panelHeight = Math.Max(UiTheme.Scale(200, this), Height - top - UiTheme.Scale(4, this));
             var panels = new[]
             {
-                (Bounds: new Rectangle(margin, 46, panelWidth, panelHeight), Month: _firstMonth),
-                (Bounds: new Rectangle(margin + panelWidth + gap, 46, panelWidth, panelHeight), Month: _firstMonth.AddMonths(1))
+                (Bounds: new Rectangle(margin, top, panelWidth, panelHeight), Month: _firstMonth),
+                (Bounds: new Rectangle(margin + panelWidth + gap, top, panelWidth, panelHeight), Month: _firstMonth.AddMonths(1))
             };
             foreach (var panel in panels)
             {
                 if (!panel.Bounds.Contains(point)) continue;
-                var gridLeft = panel.Bounds.Left + 10;
-                var gridWidth = panel.Bounds.Width - 20;
+                var gridLeft = panel.Bounds.Left + UiTheme.Scale(10, this);
+                var gridWidth = panel.Bounds.Width - UiTheme.Scale(20, this);
                 var cellWidth = gridWidth / 7f;
-                var daysTop = panel.Bounds.Top + 46 + 28;
-                var rowHeight = Math.Max(30, (panel.Bounds.Bottom - daysTop - 10) / 6);
+                var daysTop = panel.Bounds.Top + top + UiTheme.Scale(28, this);
+                var rowHeight = Math.Max(UiTheme.Scale(30, this),
+                    (panel.Bounds.Bottom - daysTop - UiTheme.Scale(10, this)) / 6);
                 if (point.Y < daysTop) return null;
                 var column = (int)((point.X - gridLeft) / cellWidth);
                 var row = (point.Y - daysTop) / rowHeight;
@@ -2994,13 +3141,15 @@ internal static class Program
 
             var topItems = _items.Where(x => x.DurationSeconds > 0).Take(12).ToList();
             var totalSeconds = _items.Sum(x => x.DurationSeconds);
-            UiTheme.DrawIcon(g, UiIcons.Chart, UiTheme.Accent, new Rectangle(18, 15, 20, 20), 17);
+            UiTheme.DrawIcon(g, UiIcons.Chart, UiTheme.Accent,
+                new Rectangle(UiTheme.S(g, 18), UiTheme.S(g, 15), UiTheme.S(g, 20), UiTheme.S(g, 20)), 17);
             UiTheme.DrawText(g, "应用时长排行", UiTheme.FontMedium,
-                new Rectangle(46, 12, Math.Max(180, Width / 2), 26), UiTheme.Text,
-                UiTheme.TextFlags | TextFormatFlags.Left);
+                new Rectangle(UiTheme.S(g, 48), UiTheme.S(g, 12), Math.Max(UiTheme.S(g, 180), Width / 2), UiTheme.S(g, 26)),
+                UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left);
             UiTheme.DrawText(g, $"当前筛选 · 总时长 {FormatDuration(totalSeconds)}",
-                UiTheme.FontCaption, new Rectangle(46, 38, Width - 60, 20), UiTheme.Muted,
-                UiTheme.TextFlags | TextFormatFlags.Left);
+                UiTheme.FontCaption,
+                new Rectangle(UiTheme.S(g, 48), UiTheme.S(g, 38), Math.Max(1, Width - UiTheme.S(g, 60)), UiTheme.S(g, 20)),
+                UiTheme.Muted, UiTheme.TextFlags | TextFormatFlags.Left);
 
             if (topItems.Count == 0)
             {
@@ -3009,40 +3158,45 @@ internal static class Program
                 return;
             }
 
-            var labelWidth = Math.Clamp((int)(Width * 0.34), 140, 250);
-            var valueWidth = 92;
-            var chartLeft = 20 + labelWidth;
-            var chartWidth = Math.Max(40, Width - chartLeft - valueWidth - 28);
-            var rowHeight = Math.Max(36, Math.Min(56, (Height - 90) / topItems.Count));
-            const int firstY = 72;
+            var labelWidth = Math.Clamp((int)(Width * 0.34), UiTheme.S(g, 140), UiTheme.S(g, 250));
+            var valueWidth = UiTheme.S(g, 92);
+            var chartLeft = UiTheme.S(g, 20) + labelWidth;
+            var chartWidth = Math.Max(UiTheme.S(g, 40), Width - chartLeft - valueWidth - UiTheme.S(g, 28));
+            var firstY = UiTheme.S(g, 72);
+            var rowHeight = Math.Max(UiTheme.S(g, 36),
+                Math.Min(UiTheme.S(g, 56), (Height - firstY - UiTheme.S(g, 18)) / topItems.Count));
             var maxSeconds = Math.Max(1L, topItems.Max(x => x.DurationSeconds));
-            using var gridPen = new Pen(UiTheme.Border);
+            using var gridPen = new Pen(UiTheme.Border, Math.Max(1f, g.DpiX / 96f));
             for (var tick = 0; tick <= 4; tick++)
             {
                 var x = chartLeft + chartWidth * tick / 4;
-                g.DrawLine(gridPen, x, firstY - 4, x, firstY + rowHeight * topItems.Count - 4);
+                g.DrawLine(gridPen, x, firstY - UiTheme.S(g, 4), x,
+                    firstY + rowHeight * topItems.Count - UiTheme.S(g, 4));
             }
 
+            var barHeight = UiTheme.S(g, 12);
             for (var i = 0; i < topItems.Count; i++)
             {
                 var item = topItems[i];
                 var y = firstY + i * rowHeight;
                 UiTheme.DrawText(g, item.AppName, UiTheme.Font,
-                    new Rectangle(20, y, labelWidth - 12, 22), UiTheme.Text,
-                    UiTheme.TextFlags | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+                    new Rectangle(UiTheme.S(g, 20), y, labelWidth - UiTheme.S(g, 12), UiTheme.S(g, 22)),
+                    UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
                 UiTheme.DrawText(g, item.Category, UiTheme.FontCaption,
-                    new Rectangle(20, y + 20, labelWidth - 12, 18), UiTheme.Muted,
-                    UiTheme.TextFlags | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+                    new Rectangle(UiTheme.S(g, 20), y + UiTheme.S(g, 20), labelWidth - UiTheme.S(g, 12), UiTheme.S(g, 18)),
+                    UiTheme.Muted, UiTheme.TextFlags | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
 
-                var track = new Rectangle(chartLeft, y + Math.Max(7, (rowHeight - 12) / 2), chartWidth, 12);
+                var track = new Rectangle(chartLeft, y + Math.Max(UiTheme.S(g, 7), (rowHeight - barHeight) / 2),
+                    chartWidth, barHeight);
                 var fraction = Math.Clamp(item.DurationSeconds / (double)maxSeconds, 0, 1);
-                var bar = new Rectangle(track.Left, track.Top, Math.Max(4, (int)(track.Width * fraction)), track.Height);
+                var bar = new Rectangle(track.Left, track.Top,
+                    Math.Max(UiTheme.S(g, 4), (int)(track.Width * fraction)), track.Height);
                 using var barBrush = new SolidBrush(GetCategoryColor(i));
-                FillRoundedRectangle(g, barBrush, bar, 6);
+                FillRoundedRectangle(g, barBrush, bar, UiTheme.S(g, 6));
 
                 UiTheme.DrawText(g, FormatDuration(item.DurationSeconds), UiTheme.Font,
-                    new Rectangle(chartLeft + chartWidth + 10, y, valueWidth, rowHeight), UiTheme.Text,
-                    UiTheme.TextFlags | TextFormatFlags.Right);
+                    new Rectangle(chartLeft + chartWidth + UiTheme.S(g, 10), y, valueWidth, rowHeight),
+                    UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Right);
             }
         }
 
@@ -3104,6 +3258,9 @@ internal static class Program
         public static Color AccentSoft = Light ? Color.FromArgb(26, 0, 0, 0) : Color.FromArgb(26, 255, 255, 255);
         public static Color Hover = Light ? Color.FromArgb(16, 0, 0, 0) : Color.FromArgb(16, 255, 255, 255);
         public static Color Pressed = Light ? Color.FromArgb(30, 0, 0, 0) : Color.FromArgb(30, 255, 255, 255);
+        // Caption hover uses the same wash Windows 11 paints on the minimize and
+        // maximize boxes; the close box keeps its own red in the window code.
+        public static Color CaptionHover = Light ? Color.FromArgb(18, 0, 0, 0) : Color.FromArgb(22, 255, 255, 255);
         public static Color Danger = Text;
         public static Color DangerSoft = Hover;
         public static Color Success = Text;
@@ -3151,6 +3308,7 @@ internal static class Program
             AccentSoft = Light ? Color.FromArgb(26, 0, 0, 0) : Color.FromArgb(26, 255, 255, 255);
             Hover = Light ? Color.FromArgb(16, 0, 0, 0) : Color.FromArgb(16, 255, 255, 255);
             Pressed = Light ? Color.FromArgb(30, 0, 0, 0) : Color.FromArgb(30, 255, 255, 255);
+            CaptionHover = Light ? Color.FromArgb(18, 0, 0, 0) : Color.FromArgb(22, 255, 255, 255);
             Danger = Text;
             DangerSoft = Hover;
             Success = Text;
@@ -3170,6 +3328,9 @@ internal static class Program
         public static readonly Font FontTitle = new("Segoe UI", 12f, FontStyle.Bold);
         public static readonly Font FontCaption = new("Segoe UI", 8.5f);
         public static readonly Font FontIcon = new("Segoe UI", 14f);
+        // Windows draws caption text at 9pt; a point size resolves against the
+        // monitor DPI on its own, so the title stays native-sized everywhere.
+        public static readonly Font CaptionFont = new("Segoe UI", 9f);
 
         public const TextFormatFlags TextFlags =
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
@@ -3188,15 +3349,21 @@ internal static class Program
             return bitmap;
         }
 
-        /// <summary>Monitor scale the whole UI is currently drawn at (1 at 96 DPI).</summary>
-        public static float DpiScale { get; set; } = 1f;
+        /// <summary>
+        /// Converts one 96-DPI design pixel to device pixels for the surface
+        /// being painted. Every hand-written metric in the control painters goes
+        /// through this, so a control whose bounds WinForms already scaled keeps
+        /// its internal rhythm at 125%, 150% or 225% alike.
+        /// </summary>
+        public static int S(Graphics g, int design) =>
+            Math.Max(1, (int)Math.Round(design * g.DpiX / 96.0));
 
         public static void DrawIcon(Graphics g, string svg, Color color, Rectangle bounds, int size = 16)
         {
             // SVG icons are cached per pixel size, so the request is scaled to the
-            // monitor before it is rasterised; otherwise they stay 96-DPI sized
+            // device the control is painted on; otherwise they stay 96-DPI sized
             // inside rectangles that grew.
-            var scaledSize = Math.Max(1, (int)Math.Round(size * DpiScale));
+            var scaledSize = S(g, size);
             var icon = Icon(svg, color, scaledSize);
             g.DrawImage(icon, bounds.Left + (bounds.Width - icon.Width) / 2,
                 bounds.Top + (bounds.Height - icon.Height) / 2, icon.Width, icon.Height);
@@ -3589,8 +3756,26 @@ internal static class Program
             IconSvg = iconSvg;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = UiTheme.ControlBack;
-            AutoSize = true;
+            // Not AutoSize: WinForms would take the DPI-resolved preferred size
+            // and then scale it again, which doubles the height at 225%. The size
+            // below is expressed in 96-DPI design pixels, so the one Scale() pass
+            // the window performs is the only conversion.
+            AutoSize = false;
             Cursor = Cursors.Hand;
+            Height = 34;
+            ApplyDesignSize();
+        }
+
+        private void ApplyDesignSize()
+        {
+            using var g = CreateGraphics();
+            var factor = Math.Max(1f, g.DpiX / 96f);
+            var textWidth = string.IsNullOrEmpty(Text)
+                ? 0
+                : (int)Math.Round(TextRenderer.MeasureText(g, Text, UiTheme.FontMedium, Size.Empty,
+                    TextFormatFlags.NoPadding).Width / factor);
+            var content = (string.IsNullOrEmpty(IconSvg) ? 0 : IconSize + 9) + textWidth;
+            Width = Math.Max(64, content + 26);
             Height = 34;
         }
 
@@ -3613,30 +3798,34 @@ internal static class Program
             // cannot show through the transparent acrylic surface.
             g.Clear(Color.Transparent);
             var color = Enabled ? UiTheme.Text : Color.FromArgb(110, UiTheme.Text);
-            var contentWidth = GetContentWidth(g);
+            var iconSize = UiTheme.S(g, IconSize);
+            var gap = UiTheme.S(g, 9);
+            var padding = UiTheme.S(g, 13);
+            var contentWidth = GetContentWidth(g, iconSize, gap);
             var x = (ClientSize.Width - contentWidth) / 2;
             if (!string.IsNullOrEmpty(IconSvg))
             {
                 UiTheme.DrawIcon(g, IconSvg, color,
-                    new Rectangle(x, 0, IconSize, ClientSize.Height), IconSize);
-                x += IconSize + 7;
+                    new Rectangle(x, 0, iconSize, ClientSize.Height), IconSize);
+                x += iconSize + gap;
             }
-            var textRect = new Rectangle(x, 0, Math.Max(1, ClientSize.Width - x - 8), ClientSize.Height);
+            var textRect = new Rectangle(x, 0, Math.Max(1, ClientSize.Width - x - padding), ClientSize.Height);
             if (!string.IsNullOrEmpty(Text))
             {
                 UiTheme.DrawText(g, Text, UiTheme.FontMedium, textRect, color, UiTheme.TextFlags);
                 if (Enabled && (_hover || _pressed))
                 {
-                    using var underline = new Pen(color, 1f);
-                    g.DrawLine(underline, textRect.Left, ClientSize.Height - 4, textRect.Right - 4, ClientSize.Height - 4);
+                    using var underline = new Pen(color, Math.Max(1f, g.DpiX / 96f));
+                    var baseline = ClientSize.Height - UiTheme.S(g, 4);
+                    g.DrawLine(underline, textRect.Left, baseline, textRect.Right - UiTheme.S(g, 4), baseline);
                 }
             }
         }
 
-        private int GetContentWidth(Graphics g)
+        private int GetContentWidth(Graphics g, int iconSize, int gap)
         {
             var width = 0;
-            if (!string.IsNullOrEmpty(IconSvg)) width += IconSize + 7;
+            if (!string.IsNullOrEmpty(IconSvg)) width += iconSize + gap;
             if (!string.IsNullOrEmpty(Text))
                 width += TextRenderer.MeasureText(g, Text, UiTheme.FontMedium, Size.Empty, TextFormatFlags.NoPadding).Width;
             return width;
@@ -3645,8 +3834,14 @@ internal static class Program
         public override Size GetPreferredSize(Size proposedSize)
         {
             using var g = CreateGraphics();
-            var width = GetContentWidth(g) + 26;
-            return new Size(Math.Max(64, width), Math.Max(30, Height));
+            var width = GetContentWidth(g, UiTheme.S(g, IconSize), UiTheme.S(g, 9)) + UiTheme.S(g, 26);
+            return new Size(Math.Max(UiTheme.S(g, 64), width), Math.Max(UiTheme.S(g, 30), Height));
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            if (IsHandleCreated) ApplyDesignSize();
         }
     }
 
@@ -3674,9 +3869,29 @@ internal static class Program
             _checked = check;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = UiTheme.ControlBack;
-            AutoSize = true;
+            // Same reason as UiButton: an AutoSize control would be scaled twice.
+            AutoSize = false;
             Cursor = Cursors.Hand;
             Height = 26;
+            ApplyDesignSize();
+        }
+
+        private void ApplyDesignSize()
+        {
+            using var g = CreateGraphics();
+            var factor = Math.Max(1f, g.DpiX / 96f);
+            var textWidth = string.IsNullOrEmpty(Text)
+                ? 0
+                : (int)Math.Round(TextRenderer.MeasureText(g, Text, UiTheme.Font, Size.Empty,
+                    TextFormatFlags.NoPadding).Width / factor);
+            Width = 18 + 9 + textWidth + 3;
+            Height = 26;
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            if (IsHandleCreated) ApplyDesignSize();
         }
 
         protected override void OnClick(EventArgs e)
@@ -3691,22 +3906,25 @@ internal static class Program
             var g = e.Graphics;
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var box = new Rectangle(0, (ClientSize.Height - 18) / 2, 18, 18);
+            var boxSize = UiTheme.S(g, 18);
+            var box = new Rectangle(0, (ClientSize.Height - boxSize) / 2, boxSize, boxSize);
+            var textLeft = box.Right + UiTheme.S(g, 9);
             var color = Enabled ? UiTheme.Text : Color.FromArgb(110, UiTheme.Text);
             if (_checked)
             {
                 using var fill = new SolidBrush(color);
-                FillRoundedRectangle(g, fill, box, 5);
+                FillRoundedRectangle(g, fill, box, UiTheme.S(g, 5));
+                var inner = UiTheme.S(g, 2);
                 UiTheme.DrawIcon(g, UiIcons.Check, UiTheme.InverseText,
-                    new Rectangle(box.X + 2, box.Y + 2, 14, 14), 15);
+                    new Rectangle(box.X + inner, box.Y + inner, boxSize - inner * 2, boxSize - inner * 2), 15);
             }
             else
             {
-                using var pen = new Pen(color);
-                DrawRoundedRectangle(g, pen, box, 5);
+                using var pen = new Pen(color, Math.Max(1f, g.DpiX / 96f));
+                DrawRoundedRectangle(g, pen, box, UiTheme.S(g, 5));
             }
             UiTheme.DrawText(g, Text, UiTheme.Font,
-                new Rectangle(26, 0, Math.Max(1, ClientSize.Width - 26), ClientSize.Height),
+                new Rectangle(textLeft, 0, Math.Max(1, ClientSize.Width - textLeft), ClientSize.Height),
                 color, UiTheme.TextFlags | TextFormatFlags.Left);
         }
 
@@ -3714,7 +3932,7 @@ internal static class Program
         {
             using var g = CreateGraphics();
             var textWidth = TextRenderer.MeasureText(g, Text, UiTheme.Font, Size.Empty, TextFormatFlags.NoPadding).Width;
-            return new Size(textWidth + 30, 26);
+            return new Size(textWidth + UiTheme.S(g, 18) + UiTheme.S(g, 9) + UiTheme.S(g, 3), UiTheme.S(g, 26));
         }
     }
 
@@ -3795,7 +4013,7 @@ internal static class Program
         private int CaretFromPoint(Point point)
         {
             using var g = CreateGraphics();
-            var x = Math.Max(0, point.X - 11);
+            var x = Math.Max(0, point.X - UiTheme.S(g, 11));
             var best = 0;
             var bestDelta = int.MaxValue;
             for (var i = 0; i <= _text.Length; i++)
@@ -3942,7 +4160,8 @@ internal static class Program
             base.OnPaint(e);
             var g = e.Graphics;
             g.Clear(Color.Transparent);
-            var textRect = new Rectangle(11, 0, Math.Max(1, ClientSize.Width - 11 - RightInset), ClientSize.Height);
+            var inset = UiTheme.S(g, 11);
+            var textRect = new Rectangle(inset, 0, Math.Max(1, ClientSize.Width - inset - UiTheme.S(g, RightInset)), ClientSize.Height);
             var display = DisplayText;
             if (string.IsNullOrEmpty(display) && !string.IsNullOrEmpty(Placeholder))
             {
@@ -3957,10 +4176,11 @@ internal static class Program
             }
             if (!_focused) return;
             var caretIndex = Math.Clamp(_caret, 0, display.Length);
-            var x = 11 + Measure(g, display[..caretIndex]);
-            var y = Math.Max(7, (ClientSize.Height - 16) / 2);
-            using var caret = new Pen(UiTheme.Text, 1f);
-            g.DrawLine(caret, x, y, x, y + 16);
+            var x = inset + Measure(g, display[..caretIndex]);
+            var caretHeight = UiTheme.S(g, 16);
+            var y = Math.Max(UiTheme.S(g, 7), (ClientSize.Height - caretHeight) / 2);
+            using var caret = new Pen(UiTheme.Text, Math.Max(1f, g.DpiX / 96f));
+            g.DrawLine(caret, x, y, x, y + caretHeight);
         }
     }
 
@@ -3981,7 +4201,7 @@ internal static class Program
             set { Text = Math.Clamp(value, _minimum, _maximum).ToString(CultureInfo.InvariantCulture); }
         }
 
-        protected override int RightInset => StepperWidth + 4;
+        protected override int RightInset => UiTheme.Scale(StepperWidth + 4, this);
 
         public UiNumberInput(int value = 1) : base(value.ToString(CultureInfo.InvariantCulture)) { }
 
@@ -4023,8 +4243,25 @@ internal static class Program
             DrawStepper(g, DownBounds, UiIcons.ChevronDown, _downHot);
         }
 
-        private Rectangle UpBounds => new(ClientSize.Width - StepperWidth - 2, 2, StepperWidth - 2, (ClientSize.Height - 4) / 2);
-        private Rectangle DownBounds => new(ClientSize.Width - StepperWidth - 2, (ClientSize.Height + 2) / 2, StepperWidth - 2, (ClientSize.Height - 4) / 2);
+        private Rectangle UpBounds
+        {
+            get
+            {
+                var width = UiTheme.Scale(StepperWidth - 2, this);
+                var gap = UiTheme.Scale(2, this);
+                var height = (ClientSize.Height - gap * 2) / 2;
+                return new Rectangle(ClientSize.Width - width - gap, gap, width, height);
+            }
+        }
+
+        private Rectangle DownBounds
+        {
+            get
+            {
+                var up = UpBounds;
+                return new Rectangle(up.X, up.Bottom, up.Width, up.Height);
+            }
+        }
 
         private void DrawStepper(Graphics g, Rectangle bounds, string svg, bool hot)
         {
@@ -4074,7 +4311,9 @@ internal static class Program
             Invalidate();
         }
 
-        private int MaxScroll => Math.Max(0, _items.Count - Math.Max(1, (ClientSize.Height - 6) / RowHeight));
+        private int RowHeightPx => UiTheme.Scale(RowHeight, this);
+
+        private int MaxScroll => Math.Max(0, _items.Count - Math.Max(1, (ClientSize.Height - UiTheme.Scale(6, this)) / RowHeightPx));
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
@@ -4122,7 +4361,7 @@ internal static class Program
 
         private int HitTest(Point point)
         {
-            var index = (point.Y - 3) / RowHeight + _scroll;
+            var index = (point.Y - UiTheme.Scale(3, this)) / RowHeightPx + _scroll;
             return index >= 0 && index < _items.Count ? index : -1;
         }
 
@@ -4130,6 +4369,7 @@ internal static class Program
         {
             base.OnPaint(e);
             var g = e.Graphics;
+            var rowHeight = RowHeightPx;
             if (_items.Count == 0)
             {
                 UiTheme.DrawText(g, "暂无条目", UiTheme.Font, ClientRectangle, UiTheme.Text,
@@ -4137,27 +4377,32 @@ internal static class Program
                 return;
             }
 
-            var maxVisible = (ClientSize.Height - 6) / RowHeight;
+            var maxVisible = (ClientSize.Height - UiTheme.S(g, 6)) / rowHeight;
             for (var row = 0; row < maxVisible && _scroll + row < _items.Count; row++)
             {
                 var index = _scroll + row;
-                var rect = new Rectangle(4, 3 + row * RowHeight, ClientSize.Width - (MaxScroll > 0 ? 22 : 9), RowHeight - 2);
+                var rect = new Rectangle(UiTheme.S(g, 4), UiTheme.S(g, 3) + row * rowHeight,
+                    ClientSize.Width - UiTheme.S(g, MaxScroll > 0 ? 22 : 9), rowHeight - UiTheme.S(g, 2));
                 if (_selected.Contains(index))
                 {
                     using var bar = new SolidBrush(UiTheme.Text);
-                    g.FillRectangle(bar, rect.Left, rect.Top + 6, 3, rect.Height - 12);
+                    g.FillRectangle(bar, rect.Left, rect.Top + UiTheme.S(g, 6),
+                        Math.Max(1, UiTheme.S(g, 3)), rect.Height - UiTheme.S(g, 12));
                 }
                 UiTheme.DrawText(g, _items[index], UiTheme.Font,
-                    new Rectangle(rect.Left + 12, rect.Top, rect.Width - 18, rect.Height),
+                    new Rectangle(rect.Left + UiTheme.S(g, 12), rect.Top,
+                        rect.Width - UiTheme.S(g, 18), rect.Height),
                     UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
             }
 
             if (MaxScroll <= 0) return;
-            var trackHeight = Math.Max(30, (ClientSize.Height - 12) * (maxVisible) / _items.Count);
-            var trackY = 6 + (long)(ClientSize.Height - 12 - trackHeight) * _scroll / MaxScroll;
+            var padding = UiTheme.S(g, 12);
+            var trackHeight = Math.Max(UiTheme.S(g, 30), (ClientSize.Height - padding) * maxVisible / _items.Count);
+            var trackY = UiTheme.S(g, 6) + (long)(ClientSize.Height - padding - trackHeight) * _scroll / MaxScroll;
             using var thumb = new SolidBrush(UiTheme.Text);
             FillRoundedRectangle(g, thumb,
-                new Rectangle(ClientSize.Width - 11, (int)trackY, 4, trackHeight), 2);
+                new Rectangle(ClientSize.Width - UiTheme.S(g, 11), (int)trackY,
+                    Math.Max(2, UiTheme.S(g, 4)), trackHeight), UiTheme.S(g, 2));
         }
     }
 
@@ -4181,6 +4426,11 @@ internal static class Program
 
         private const int HeaderHeight = 38;
         private const int RowHeight = 32;
+
+        // Scaled once per use so the header, the rows and every hit test agree on
+        // the same device-pixel rhythm at any monitor scale.
+        private int HeaderPx => UiTheme.Scale(HeaderHeight, this);
+        private int RowPx => UiTheme.Scale(RowHeight, this);
 
         public List<UiGridColumn> Columns { get; } = new();
         public bool AllowEdit { get; set; }
@@ -4253,14 +4503,14 @@ internal static class Program
         private int[] GetColumnWidths()
         {
             var total = Columns.Sum(c => Math.Max(0.01f, c.Weight));
-            var available = Math.Max(120, ClientSize.Width - 30);
+            var available = Math.Max(UiTheme.Scale(120, this), ClientSize.Width - UiTheme.Scale(30, this));
             var widths = new int[Columns.Count];
             var used = 0;
             for (var i = 0; i < Columns.Count; i++)
             {
                 widths[i] = i == Columns.Count - 1
                     ? available - used
-                    : Math.Max(40, (int)(available * Math.Max(0.01f, Columns[i].Weight) / total));
+                    : Math.Max(UiTheme.Scale(40, this), (int)(available * Math.Max(0.01f, Columns[i].Weight) / total));
                 used += widths[i];
             }
             return widths;
@@ -4269,20 +4519,20 @@ internal static class Program
         private Rectangle HeaderBounds(int column)
         {
             var widths = GetColumnWidths();
-            var x = 12;
+            var x = UiTheme.Scale(12, this);
             for (var i = 0; i < column; i++) x += widths[i];
-            return new Rectangle(x, 0, widths[column], HeaderHeight);
+            return new Rectangle(x, 0, widths[column], HeaderPx);
         }
 
         private Rectangle CellBounds(int row, int column)
         {
             var rect = HeaderBounds(column);
-            rect.Y = HeaderHeight + 6 + (row - _scroll) * RowHeight;
-            rect.Height = RowHeight - 2;
+            rect.Y = HeaderPx + UiTheme.Scale(6, this) + (row - _scroll) * RowPx;
+            rect.Height = RowPx - UiTheme.Scale(2, this);
             return rect;
         }
 
-        private int MaxScroll => Math.Max(0, RowCount - Math.Max(1, (ClientSize.Height - HeaderHeight - 14) / RowHeight));
+        private int MaxScroll => Math.Max(0, RowCount - Math.Max(1, (ClientSize.Height - HeaderPx - UiTheme.Scale(14, this)) / RowPx));
 
         private string GetText(int row, int column)
         {
@@ -4314,14 +4564,16 @@ internal static class Program
                 return;
             EndEdit();
             var bounds = CellBounds(row, column);
-            if (bounds.Bottom < HeaderHeight || bounds.Top > ClientSize.Height)
+            if (bounds.Bottom < HeaderPx || bounds.Top > ClientSize.Height)
                 return;
             _editRow = row;
             _editColumn = column;
             _editor = new UiInput(GetText(row, column))
             {
                 BackColor = Color.Transparent,
-                Bounds = new Rectangle(bounds.X + 2, bounds.Y + 2, Math.Max(40, bounds.Width - 4), bounds.Height - 4)
+                Bounds = new Rectangle(bounds.X + UiTheme.Scale(2, this), bounds.Y + UiTheme.Scale(2, this),
+                    Math.Max(UiTheme.Scale(40, this), bounds.Width - UiTheme.Scale(4, this)),
+                    bounds.Height - UiTheme.Scale(4, this))
             };
             _editor.KeyDown += (_, e) =>
             {
@@ -4353,7 +4605,9 @@ internal static class Program
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            var row = e.Y >= HeaderHeight + 6 ? (e.Y - HeaderHeight - 6) / RowHeight + _scroll : -1;
+            var row = e.Y >= HeaderPx + UiTheme.Scale(6, this)
+                ? (e.Y - HeaderPx - UiTheme.Scale(6, this)) / RowPx + _scroll
+                : -1;
             if (row != _hoverRow) { _hoverRow = row; Invalidate(); }
         }
 
@@ -4368,10 +4622,11 @@ internal static class Program
         {
             base.OnMouseClick(e);
             if (_editor is not null) EndEdit();
-            if (e.Y < HeaderHeight && e.X >= 12)
+            var gutter = UiTheme.Scale(12, this);
+            if (e.Y < HeaderPx && e.X >= gutter)
             {
                 var widths = GetColumnWidths();
-                var x = 12;
+                var x = gutter;
                 for (var i = 0; i < Columns.Count; i++)
                 {
                     if (e.X < x + widths[i])
@@ -4383,17 +4638,16 @@ internal static class Program
                 }
                 return;
             }
-            if (e.X > ClientSize.Width - 14 && MaxScroll > 0)
+            if (e.X > ClientSize.Width - UiTheme.Scale(14, this) && MaxScroll > 0)
             {
-                var visible = Math.Max(1, (ClientSize.Height - HeaderHeight - 14) / RowHeight);
-                var pages = Math.Max(1, RowCount / visible);
+                var visible = Math.Max(1, (ClientSize.Height - HeaderPx - UiTheme.Scale(14, this)) / RowPx);
                 if (e.Y < ClientSize.Height / 2) _scroll = Math.Max(0, _scroll - visible);
                 else _scroll = Math.Min(MaxScroll, _scroll + visible);
                 Invalidate();
                 return;
             }
-            if (e.Y < HeaderHeight + 6) return;
-            var row = (e.Y - HeaderHeight - 6) / RowHeight + _scroll;
+            if (e.Y < HeaderPx + UiTheme.Scale(6, this)) return;
+            var row = (e.Y - HeaderPx - UiTheme.Scale(6, this)) / RowPx + _scroll;
             if (row < 0 || row >= RowCount)
             {
                 _selected.Clear();
@@ -4421,11 +4675,11 @@ internal static class Program
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
-            if (!AllowEdit || e.Y < HeaderHeight + 6) return;
-            var row = (e.Y - HeaderHeight - 6) / RowHeight + _scroll;
+            if (!AllowEdit || e.Y < HeaderPx + UiTheme.Scale(6, this)) return;
+            var row = (e.Y - HeaderPx - UiTheme.Scale(6, this)) / RowPx + _scroll;
             if (row < 0 || row >= RowCount) return;
             var widths = GetColumnWidths();
-            var x = 12;
+            var x = UiTheme.Scale(12, this);
             for (var i = 0; i < Columns.Count; i++)
             {
                 if (e.X < x + widths[i]) { BeginEdit(row, i); return; }
@@ -4447,41 +4701,52 @@ internal static class Program
         {
             base.OnPaint(e);
             var g = e.Graphics;
-            using var headerLine = new Pen(UiTheme.BorderStrong);
-            g.DrawLine(headerLine, 12, HeaderHeight, ClientSize.Width - 12, HeaderHeight);
+            var header = HeaderPx;
+            var rowPx = RowPx;
+            var gutter = UiTheme.Scale(12, this);
+            using var headerLine = new Pen(UiTheme.BorderStrong, Math.Max(1f, g.DpiX / 96f));
+            g.DrawLine(headerLine, gutter, header, ClientSize.Width - gutter, header);
 
             var widths = GetColumnWidths();
-            var x = 12;
+            var x = gutter;
             for (var i = 0; i < Columns.Count; i++)
             {
-                var textRect = new Rectangle(x + 12, 0, widths[i] - 24, HeaderHeight);
+                var textRect = new Rectangle(x + UiTheme.Scale(12, this), 0,
+                    Math.Max(1, widths[i] - UiTheme.Scale(24, this)), header);
                 UiTheme.DrawText(g, Columns[i].Title, UiTheme.FontMedium, textRect,
                     i == SortColumn ? UiTheme.Accent : UiTheme.HeaderText,
                     UiTheme.TextFlags | TextFormatFlags.Left);
                 if (i == SortColumn)
                 {
+                    var arrow = UiTheme.Scale(16, this);
                     UiTheme.DrawIcon(g, SortDescending ? UiIcons.ChevronDown : UiIcons.ChevronUp,
-                        UiTheme.Accent, new Rectangle(textRect.Right - 16, 0, 16, HeaderHeight), 12);
+                        UiTheme.Accent, new Rectangle(textRect.Right - arrow, 0, arrow, header), 12);
                 }
                 x += widths[i];
             }
 
-            var visible = Math.Max(1, (ClientSize.Height - HeaderHeight - 14) / RowHeight);
-            var clip = new Rectangle(2, HeaderHeight + 1, ClientSize.Width - 4, ClientSize.Height - HeaderHeight - 3);
+            var visible = Math.Max(1, (ClientSize.Height - header - UiTheme.Scale(14, this)) / rowPx);
+            var clip = new Rectangle(UiTheme.Scale(2, this), header + 1,
+                Math.Max(1, ClientSize.Width - UiTheme.Scale(4, this)),
+                Math.Max(1, ClientSize.Height - header - UiTheme.Scale(3, this)));
             g.SetClip(clip);
             for (var row = _scroll; row < Math.Min(RowCount, _scroll + visible + 1); row++)
             {
-                var y = HeaderHeight + 6 + (row - _scroll) * RowHeight;
-                var rect = new Rectangle(4, y, ClientSize.Width - (MaxScroll > 0 ? 22 : 9), RowHeight - 2);
+                var y = header + UiTheme.Scale(6, this) + (row - _scroll) * rowPx;
+                var rect = new Rectangle(UiTheme.Scale(4, this), y,
+                    ClientSize.Width - UiTheme.Scale(MaxScroll > 0 ? 22 : 9, this),
+                    rowPx - UiTheme.Scale(2, this));
                 if (_selected.Contains(row))
                 {
                     using var bar = new SolidBrush(UiTheme.Text);
-                    g.FillRectangle(bar, rect.Left, rect.Top + 6, 3, rect.Height - 12);
+                    g.FillRectangle(bar, rect.Left, rect.Top + UiTheme.Scale(6, this),
+                        Math.Max(1, UiTheme.Scale(3, this)), rect.Height - UiTheme.Scale(12, this));
                 }
-                x = 12;
+                x = gutter;
                 for (var column = 0; column < Columns.Count; column++)
                 {
-                    var cell = new Rectangle(x + 10, rect.Y, widths[column] - 20, rect.Height);
+                    var cell = new Rectangle(x + UiTheme.Scale(10, this), rect.Y,
+                        Math.Max(1, widths[column] - UiTheme.Scale(20, this)), rect.Height);
                     UiTheme.DrawText(g, GetText(row, column), UiTheme.Font, cell,
                         UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
                     x += widths[column];
@@ -4496,11 +4761,15 @@ internal static class Program
             }
 
             if (MaxScroll <= 0) return;
-            var trackHeight = Math.Max(28, (ClientSize.Height - HeaderHeight - 12) * visible / RowCount);
-            var trackY = HeaderHeight + 6 + (long)(ClientSize.Height - HeaderHeight - 12 - trackHeight) * _scroll / MaxScroll;
+            var padding = UiTheme.Scale(12, this);
+            var trackHeight = Math.Max(UiTheme.Scale(28, this),
+                (ClientSize.Height - header - padding) * visible / RowCount);
+            var trackY = header + UiTheme.Scale(6, this)
+                + (long)(ClientSize.Height - header - padding - trackHeight) * _scroll / MaxScroll;
             using var thumb = new SolidBrush(UiTheme.Text);
             FillRoundedRectangle(g, thumb,
-                new Rectangle(ClientSize.Width - 12, (int)trackY, 4, trackHeight), 2);
+                new Rectangle(ClientSize.Width - UiTheme.Scale(12, this), (int)trackY,
+                    Math.Max(2, UiTheme.Scale(4, this)), trackHeight), UiTheme.Scale(2, this));
         }
     }
 
@@ -4745,6 +5014,12 @@ internal static class Program
         private int _hover = -1;
         private bool _opening = true;
 
+        // A borderless popup has no WinForms auto-scaling, so every metric is
+        // converted here instead.
+        private int Px(int design) => UiTheme.Scale(design, this);
+        private int ItemPx => Px(ItemHeight);
+        private int PaddingPx => Px(PaddingY);
+
         public UiMenuForm(IEnumerable<UiMenuEntry> entries)
         {
             _entries = entries.ToList();
@@ -4755,7 +5030,8 @@ internal static class Program
             BackColor = UiTheme.ControlBack;
             DoubleBuffered = true;
             ResizeRedraw = true;
-            ClientSize = new Size(MenuWidth, PaddingY * 2 + _entries.Count * ItemHeight);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
             UiNative.PrepareWindow(this, UiTheme.RadiusControl);
             Shown += (_, _) =>
             {
@@ -4768,20 +5044,20 @@ internal static class Program
         {
             var point = Control.MousePosition;
             var screen = Screen.FromPoint(point).WorkingArea;
-            var x = Math.Min(point.X, screen.Right - MenuWidth - 8);
-            var y = Math.Min(point.Y, screen.Bottom - ClientSize.Height - 8);
-            Location = new Point(Math.Max(screen.Left + 8, x), Math.Max(screen.Top + 8, y));
+            var x = Math.Min(point.X, screen.Right - Width - Px(8));
+            var y = Math.Min(point.Y, screen.Bottom - Height - Px(8));
+            Location = new Point(Math.Max(screen.Left + Px(8), x), Math.Max(screen.Top + Px(8), y));
             Show();
         }
 
         public void ShowUnder(Control anchor)
         {
             var screen = Screen.FromControl(anchor).WorkingArea;
-            var x = Math.Min(anchor.PointToScreen(Point.Empty).X, screen.Right - MenuWidth - 8);
-            var y = anchor.PointToScreen(new Point(0, anchor.Height + 5)).Y;
-            if (y + ClientSize.Height > screen.Bottom)
-                y = anchor.PointToScreen(Point.Empty).Y - ClientSize.Height - 5;
-            Location = new Point(Math.Max(screen.Left + 8, x), Math.Max(screen.Top + 8, y));
+            var x = Math.Min(anchor.PointToScreen(Point.Empty).X, screen.Right - Width - Px(8));
+            var y = anchor.PointToScreen(new Point(0, anchor.Height + Px(5))).Y;
+            if (y + Height > screen.Bottom)
+                y = anchor.PointToScreen(Point.Empty).Y - Height - Px(5);
+            Location = new Point(Math.Max(screen.Left + Px(8), x), Math.Max(screen.Top + Px(8), y));
             Show();
         }
 
@@ -4803,26 +5079,32 @@ internal static class Program
             using var pen = new Pen(UiTheme.BorderStrong);
             DrawRoundedRectangle(g, pen, bounds, UiTheme.RadiusControl);
 
+            var itemHeight = ItemPx;
+            var padding = PaddingPx;
+            var iconSize = Px(16);
+            var iconLeft = Px(9);
+            var textLeft = Px(36);
             for (var i = 0; i < _entries.Count; i++)
             {
                 var entry = _entries[i];
-                var rect = new Rectangle(5, PaddingY + i * ItemHeight, ClientSize.Width - 11, ItemHeight - 2);
+                var rect = new Rectangle(Px(5), padding + i * itemHeight,
+                    ClientSize.Width - Px(11), itemHeight - Px(2));
                 if (entry.Separator)
                 {
                     using var line = new Pen(UiTheme.Border);
-                    g.DrawLine(line, rect.Left + 12, rect.Top + rect.Height / 2,
-                        rect.Right - 12, rect.Top + rect.Height / 2);
+                    g.DrawLine(line, rect.Left + Px(12), rect.Top + rect.Height / 2,
+                        rect.Right - Px(12), rect.Top + rect.Height / 2);
                     continue;
                 }
-                var iconRect = new Rectangle(rect.Left + 9, rect.Top, 16, rect.Height);
+                var iconRect = new Rectangle(rect.Left + iconLeft, rect.Top, iconSize, rect.Height);
                 if (!string.IsNullOrEmpty(entry.IconSvg))
-                    UiTheme.DrawIcon(g, entry.IconSvg,
-                        entry.Checked ? UiTheme.Text : UiTheme.Text, iconRect, 15);
+                    UiTheme.DrawIcon(g, entry.IconSvg, UiTheme.Text, iconRect, 15);
                 else if (entry.Checked)
                     UiTheme.DrawIcon(g, UiIcons.Check, UiTheme.Text,
-                        new Rectangle(iconRect.X, iconRect.Y, 16, iconRect.Height), 16);
+                        new Rectangle(iconRect.X, iconRect.Y, iconSize, iconRect.Height), 16);
                 UiTheme.DrawText(g, entry.Text, UiTheme.Font,
-                    new Rectangle(rect.Left + 34, rect.Top, rect.Width - 40, rect.Height),
+                    new Rectangle(rect.Left + textLeft, rect.Top,
+                        Math.Max(1, rect.Width - textLeft - Px(6)), rect.Height),
                     UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left);
             }
         }
@@ -4830,7 +5112,7 @@ internal static class Program
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            var index = (e.Y - PaddingY) / ItemHeight;
+            var index = (e.Y - PaddingPx) / ItemPx;
             if (index >= 0 && index < _entries.Count && !_entries[index].Separator)
             {
                 if (index != _hover) { _hover = index; Invalidate(); }
@@ -4848,7 +5130,7 @@ internal static class Program
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            var index = (e.Y - PaddingY) / ItemHeight;
+            var index = (e.Y - PaddingPx) / ItemPx;
             if (index < 0 || index >= _entries.Count || _entries[index].Separator) return;
             var action = _entries[index].Action;
             Close();
@@ -4892,6 +5174,8 @@ internal static class Program
         private readonly UiDialogIcon _icon;
         private readonly UiButton _primary;
         private readonly UiButton? _secondary;
+        private readonly int _bodyTop;
+        private readonly int _buttonTop;
 
         // Native message boxes carry a close button and nothing else: a fixed
         // modal dialog has no meaningful minimized or maximized state, and a
@@ -4901,25 +5185,35 @@ internal static class Program
         public UiDialogForm(string message, string title, UiDialogButtons buttons, UiDialogIcon icon)
         {
             _icon = icon;
-            var width = 452;
+            // Everything below is expressed in 96-DPI design pixels; the window's
+            // single Scale pass converts it, so the dialog keeps one margin for the
+            // icon, the text and the buttons at every monitor scale.
+            const int margin = 20;
+            const int width = 452;
+            const int caption = 32;
+            const int buttonHeight = 34;
             using var g = CreateGraphics();
-            // Text spans the dialog width minus one margin: there is no separate
-            // body icon any more, the window icon already carries that.
-            var textHeight = TextRenderer.MeasureText(g, message, UiTheme.Font,
-                new Size(width - 48, int.MaxValue),
-                UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left).Height;
-            ClientSize = new Size(width, S(36) + S(20) + textHeight + S(20) + S(52));
+            var factor = Math.Max(1f, g.DpiX / 96f);
+            var textWidth = width - margin * 2;
+            var textHeight = (int)Math.Ceiling(TextRenderer.MeasureText(g, message, UiTheme.Font,
+                new Size((int)Math.Round(textWidth * factor), int.MaxValue),
+                UiTheme.TextFlags | TextFormatFlags.WordBreak | TextFormatFlags.Left).Height / factor);
+            // The button flows directly under the text; nothing reserves extra
+            // vertical space, so the dialog hugs its content.
+            Size = new Size(width, caption + 14 + textHeight + 16 + buttonHeight + 14);
+            _buttonTop = caption + 14 + textHeight + 16;
             StartPosition = FormStartPosition.CenterParent;
             MinimizeBox = false;
             MaximizeBox = false;
             SetTitle(title, "", icon == UiDialogIcon.Error ? UiIcons.Warning : UiIcons.InfoCircle);
 
+            _bodyTop = caption + 14;
             var label = new UiLabel(message)
             {
                 // AutoSize would discard the wrap width below and stretch the
                 // dialog content past its own edge.
                 AutoSize = false,
-                Bounds = new Rectangle(S(24), S(36) + S(20), width - S(48), textHeight + S(4))
+                Bounds = new Rectangle(margin, _bodyTop, textWidth, textHeight + 2)
             };
             Controls.Add(label);
 
@@ -4948,21 +5242,23 @@ internal static class Program
                 _secondary = null;
             }
 
-            LayoutButtons();
-            Resize += (_, _) => LayoutButtons();
+            Resize += (_, _) => { if (!AcrylicSettingsForm.IsScaling) LayoutButtons(); };
         }
 
         private void LayoutButtons()
         {
-            var bottom = ClientSize.Height - S(48);
-            _primary.Location = new Point(ClientSize.Width - _primary.Width - S(22), bottom);
+            var bottom = S(_buttonTop);
+            _primary.Location = new Point(ClientSize.Width - _primary.Width - S(20), bottom);
             if (_secondary is not null)
                 _secondary.Location = new Point(_primary.Left - _secondary.Width - S(10), bottom);
         }
 
         // The tree is scaled after the constructor has run, so the offsets above
         // have to be recomputed with the scaled metrics.
-        protected override void OnDpiScaled() => LayoutButtons();
+        protected override void OnDpiScaled()
+        {
+            LayoutButtons();
+        }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
@@ -5507,7 +5803,7 @@ internal static class Program
                 }
 
                 UiTheme.DrawText(g, item.Text, _rowFont,
-                    new Rectangle(bounds.X + Px(35), bounds.Y, bounds.Width - Px(50), bounds.Height),
+                    new Rectangle(bounds.X + Px(37), bounds.Y, Math.Max(1, bounds.Width - Px(52)), bounds.Height),
                     isDanger ? DangerColor : TextColor, UiTheme.TextFlags | TextFormatFlags.Left);
             }
         }
