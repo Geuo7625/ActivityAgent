@@ -2293,13 +2293,13 @@ internal static class Program
 
         public AcrylicSettingsForm()
         {
-            // A true borderless window is required here. A framed window keeps
-            // WS_THICKFRAME even when WM_NCCALCSIZE reports no non-client area;
-            // DWM reserves that hidden border and leaves a visible ring around
-            // the acrylic surface where the desktop shows through. The caption
-            // and edge resize strips below already provide every interaction a
-            // native frame would, so no frame style is needed.
-            FormBorderStyle = FormBorderStyle.None;
+            // A dialog frame keeps the DWM caption/acrylic treatment but has no
+            // WS_THICKFRAME. A sizable frame reserves a hidden resize border
+            // even with WM_NCCALCSIZE returning zero, which leaves a ring where
+            // the desktop shows through. A truly borderless window loses the
+            // acrylic on the caption, so FixedDialog is the frame style that
+            // keeps one continuous surface. Resizing is handled below.
+            FormBorderStyle = FormBorderStyle.FixedDialog;
             // No legacy sizing grip in the corner: the window has no native frame
             // for it to belong to.
             SizeGripStyle = SizeGripStyle.Hide;
@@ -2913,11 +2913,9 @@ internal static class Program
 
                 // Repaint from a clean surface every time. Without this the double
                 // buffer keeps the previous frame and every hover re-draws the same
-                // glyph over itself, which reads as a second icon. On a borderless
-                // window the caption is client area; transparent clears make
-                // WinForms paint it white, so use the same black DWM colour key
-                // as the rest of the acrylic surface.
-                g.Clear(UiTheme.ControlBack);
+                // glyph over itself, which reads as a second icon. Clearing to
+                // transparent keeps the acrylic visible under the caption.
+                g.Clear(Color.Transparent);
 
                 var top = TitleTop;
                 var iconSize = S(CaptionIconSize);
