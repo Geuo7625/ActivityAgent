@@ -2283,7 +2283,6 @@ internal static class Program
         private const int TitleBarHeight = 32;
         private const int CaptionButtonWidth = 46;
         private const int CaptionButtonHeight = 32;
-        private const int CaptionRightInset = 7;
         private const int CaptionIconLeft = 13;
         private const int CaptionIconSize = 16;
         private const int CaptionIconGap = 7;
@@ -2602,7 +2601,7 @@ internal static class Program
 
         private int CaptionSlotCount => ShowMinMaxButtons ? 3 : 1;
 
-        private int CaptionStripWidth => CaptionSlotCount * CaptionWidthPx + S(CaptionRightInset);
+        private int CaptionStripWidth => CaptionSlotCount * CaptionWidthPx;
 
         private int TitleBarPx => S(TitleBarHeight);
 
@@ -2611,12 +2610,12 @@ internal static class Program
         private int CaptionHeightPx => S(CaptionButtonHeight);
 
         /// <summary>
-        /// One slot per native caption button, flush to the right edge with the
-        /// same inset Windows leaves, and filling the strip from top to bottom
-        /// like the native buttons do.
+        /// One slot per caption button, flush to the right edge of the window and
+        /// filling the strip from top to bottom. The window's DWM corner clips
+        /// the last slot, so no separate inset is painted around it.
         /// </summary>
         private Rectangle CaptionSlotBounds(int slot) =>
-            new(ClientSize.Width - _windowInset.Right - S(CaptionRightInset) - (CaptionSlotCount - slot) * CaptionWidthPx,
+            new(ClientSize.Width - _windowInset.Right - (CaptionSlotCount - slot) * CaptionWidthPx,
                 TitleTop,
                 CaptionWidthPx, TitleBarPx);
 
