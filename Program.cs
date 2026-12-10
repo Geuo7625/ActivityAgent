@@ -5463,9 +5463,6 @@ internal static class Program
             var g = e.Graphics;
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var bounds = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-            using var pen = new Pen(UiTheme.BorderStrong);
-            DrawRoundedRectangle(g, pen, bounds, UiTheme.RadiusControl);
 
             var itemHeight = ItemPx;
             var padding = PaddingPx;
@@ -6123,22 +6120,6 @@ internal static class Program
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-
-            // Match the overlay to DWM's window corners: no inset second card and no
-            // oversized radius, otherwise two visibly different rounded outlines appear.
-            var scale = DpiScale;
-            var borderWidth = Math.Max(0.7f, 0.75f * scale);
-            var radius = Math.Max(2, (int)Math.Round(8 * scale));
-            var borderColor = _isLight
-                ? Color.FromArgb(28, 0, 0, 0)
-                : Color.FromArgb(36, 255, 255, 255);
-            using var border = new Pen(borderColor, borderWidth);
-            // Keep the hairline just inside the same silhouette instead of drawing
-            // a second, smaller rounded rectangle.
-            var borderBounds = new Rectangle(1, 1,
-                Math.Max(1, ClientSize.Width - 2), Math.Max(1, ClientSize.Height - 2));
-            using var borderPath = RoundedRect(borderBounds, Math.Max(1, radius - 1));
-            g.DrawPath(border, borderPath);
 
             for (var i = 0; i < _items.Count; i++)
             {
