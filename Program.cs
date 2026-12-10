@@ -2415,18 +2415,19 @@ internal static class Program
         /// </summary>
         protected override void OnDpiChanged(DpiChangedEventArgs e)
         {
-            base.OnDpiChanged(e);
+            // WinForms already scales an AutoScaleMode.Dpi window when Windows
+            // changes the monitor DPI. Suppress the hand-written layout hooks
+            // during that pass, then re-run them once with the new device
+            // metrics. Scaling the tree here a second time would shrink it by
+            // the ratio again (125% -> 100% produced 80% of the design size).
+            IsScaling = true;
+            try { base.OnDpiChanged(e); }
+            finally { IsScaling = false; }
+
             var newDpi = e.DeviceDpiNew;
             if (_lastDpi <= 0 || newDpi == _lastDpi)
                 return;
-            var ratio = (float)newDpi / _lastDpi;
             _lastDpi = newDpi;
-
-            IsScaling = true;
-            SuspendLayout();
-            try { Scale(new SizeF(ratio, ratio)); }
-            finally { IsScaling = false; }
-            ResumeLayout(true);
 
             FitToWorkArea();
             UpdateMaximizedPadding();
