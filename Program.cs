@@ -2288,6 +2288,7 @@ internal static class Program
         private const int CaptionIconGap = 7;
 
         private System.Windows.Forms.Timer? _blurTimer;
+        private readonly IMessageFilter _resizeFilter;
         private Padding _windowInset = Padding.Empty;
         private int _titleHover = -1;
 
@@ -2323,6 +2324,12 @@ internal static class Program
             Font = UiTheme.Font;
 
             UiNative.PrepareCaptionWindow(this);
+
+            // Edge resizing is handled by a message filter instead of overlay
+            // controls: a child HWND along the border would mask the acrylic
+            // and the caption hover fill, leaving a visible ring.
+            _resizeFilter = new EdgeResizeMessageFilter(this);
+            Application.AddMessageFilter(_resizeFilter);
 
             _blurTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _blurTimer.Tick += (_, _) =>
@@ -2380,6 +2387,7 @@ internal static class Program
             if (disposing)
             {
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+                Application.RemoveMessageFilter(_resizeFilter);
                 _blurTimer?.Dispose();
             }
             base.Dispose(disposing);
@@ -2699,6 +2707,114 @@ internal static class Program
             if (_resizeEdge == 0)
                 return;
             _resizeEdge = 0;
+        }
+
+        /// <summary>
+        /// Edge hit test for a screen position, used by the message filter when
+        /// a docked child control would otherwise receive the mouse message.
+        /// Caption buttons keep their own hits so they stay clickable.
+        /// </summary>
+        private int EdgeAtScreen(Point screen)
+        {
+            if (WindowState != FormWindowState.Normal || !Visible)
+                return 0;
+
+            var point = PointToClient(screen);
+            if (point.X < 0 || point.Y < 0 || point.X >= ClientSize.Width || point.Y >= ClientSize.Height)
+                return 0;
+            if (point.Y >= TitleTop && point.Y < TitleBottom &&
+                point.X >= ClientSize.Width - _windowInset.Right - CaptionStripWidth)
+                return 0;
+
+            var band = Math.Max(4, S(6));
+            var left = point.X <= band;
+            var right = point.X >= ClientSize.Width - _windowInset.Right - band;
+            var top = point.Y <= _windowInset.Top + band;
+            var bottom = point.Y >= ClientSize.Height - _windowInset.Bottom - band;
+
+            if (left && top) return HtTopLeft;
+            if (right && top) return HtTopRight;
+            if (left && bottom) return HtBottomLeft;
+            if (right && bottom) return HtBottomRight;
+            if (left) return HtLeft;
+            if (right) return HtRight;
+            if (top) return HtTop;
+            if (bottom) return HtBottom;
+            return 0;
+        }
+
+        private static Cursor ResizeCursor(int edge) => edge switch
+        {
+            HtLeft or HtRight => Cursors.SizeWE,
+            HtTop or HtBottom => Cursors.SizeNS,
+            HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
+            HtTopRight or HtBottomLeft => Cursors.SizeNESW,
+            _ => Cursors.Default
+        };
+
+        private bool ContainsWindow(nint hwnd)
+        {
+            var control = Control.FromHandle(hwnd);
+            while (control is not null)
+            {
+                if (ReferenceEquals(control, this))
+                    return true;
+                control = control.Parent;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Receives edge mouse messages before child controls consume them.
+        /// No window or painting is added, so the acrylic reaches every edge.
+        /// </summary>
+        private sealed class EdgeResizeMessageFilter : IMessageFilter
+        {
+            private readonly AcrylicSettingsForm _form;
+
+            public EdgeResizeMessageFilter(AcrylicSettingsForm form) => _form = form;
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (_form.IsDisposed || !_form.Visible || !_form.ContainsWindow(m.HWnd))
+                    return false;
+
+                switch (m.Msg)
+                {
+                    case WmMouseMove:
+                    case WmNcMouseMove:
+                        if (_form.IsEdgeResizing)
+                        {
+                            _form.UpdateResize();
+                            return true;
+                        }
+                        var overEdge = _form.EdgeAtScreen(Cursor.Position);
+                        if (overEdge != 0)
+                            Cursor.Current = ResizeCursor(overEdge);
+                        return false;
+
+                    case WmLButtonDown:
+                    case WmNcLButtonDown:
+                        if (_form.IsEdgeResizing)
+                            return true;
+                        var pressedEdge = _form.EdgeAtScreen(Cursor.Position);
+                        if (pressedEdge == 0)
+                            return false;
+                        _form.BeginEdgeResize(pressedEdge);
+                        m.Result = nint.Zero;
+                        return true;
+
+                    case WmLButtonUp:
+                    case WmNcLButtonUp:
+                        if (!_form.IsEdgeResizing)
+                            return false;
+                        _form.StopEdgeResize();
+                        Cursor.Current = Cursors.Default;
+                        m.Result = nint.Zero;
+                        return true;
+                }
+                return false;
+            }
         }
 
         private void UpdateResize()
