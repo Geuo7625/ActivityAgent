@@ -2255,6 +2255,7 @@ internal static class Program
 
     private class AcrylicSettingsForm : Form
     {
+        private const int WmSetCursor = 0x0020;
         private const int WmNcHitTest = 0x0084;
         private const int WmMouseMove = 0x0200;
         private const int WmNcCalcSize = 0x0083;
@@ -2284,7 +2285,6 @@ internal static class Program
         // to device pixels by S() on every use.
         private const int TitleBarHeight = 32;
         private const int CaptionButtonWidth = 46;
-        private const int CaptionButtonHeight = 32;
         private const int CaptionIconLeft = 13;
         private const int CaptionIconSize = 16;
         private const int CaptionIconGap = 7;
@@ -2453,6 +2453,20 @@ internal static class Program
                             return;
                         }
                     }
+                    else if (m.Msg == WmSetCursor)
+                    {
+                        // A docked child sees the cursor first. Claim it only on
+                        // the resize band; otherwise the child keeps its own
+                        // Hand / IBeam / default cursor untouched.
+                        var edge = _form.ResizeEdgeAt(_form.PointToClient(Cursor.Position));
+                        var resizeCursor = ResizeCursor(edge);
+                        if (resizeCursor is not null)
+                        {
+                            Cursor.Current = resizeCursor;
+                            m.Result = (nint)1;
+                            return;
+                        }
+                    }
                 }
                 base.WndProc(ref m);
             }
@@ -2504,32 +2518,32 @@ internal static class Program
             // Hand-laid-out pages get one final pass with device metrics, after
             // the tree has been scaled and nothing will scale it again.
             LayoutReady?.Invoke(this, EventArgs.Empty);
-            _lastDpi = DeviceDpi;
+            _lastDpi = EffectiveDpi;
         }
 
         /// <summary>
-        /// A window moved to a monitor with a different scale must rescale by the
-        /// ratio between the two DPIs, not by DeviceDpi/96 again (the tree was
-        /// already converted at load time).
+        /// A window moved to a monitor with a different scale must end up exactly
+        /// as if it had been created at that scale. WinForms' base implementation
+        /// resizes the window to the event's suggested rectangle; that geometry
+        /// is discarded here and every value is rebuilt from the 96-DPI design.
         /// </summary>
         protected override void OnDpiChanged(DpiChangedEventArgs e)
         {
-            // AutoScaleMode is None, so WinForms leaves the tree alone here.
-            // Convert from the old factor to the new one: the current bounds are
-            // design * oldFactor, so multiplying by new/old yields design *
-            // newFactor. That is a ratio of two design-based factors, never a
-            // second multiply by DeviceDpi/96 on already-scaled values.
             IsScaling = true;
             try { base.OnDpiChanged(e); }
             finally { IsScaling = false; }
 
             var newDpi = e.DeviceDpiNew;
-            if (_lastDpi <= 0 || newDpi == _lastDpi)
-                return;
-            var oldDpi = e.DeviceDpiOld > 0 ? e.DeviceDpiOld : _lastDpi;
-            _lastDpi = newDpi;
+            var changed = _lastDpi <= 0 || newDpi != _lastDpi;
 
-            if (oldDpi != newDpi)
+            // The control tree was converted at load time by new/old. WinForms
+            // already changed Bounds in base.OnDpiChanged, so scale only the
+            // children by that ratio, then re-derive the outer bounds from design.
+            var oldDpi = e.DeviceDpiOld > 0 ? e.DeviceDpiOld : (_lastDpi > 0 ? _lastDpi : newDpi);
+            _lastDpi = newDpi;
+            // Only scale the tree when the DPI really changed. A duplicate event
+            // must not multiply the already-correct child bounds again.
+            if (changed && oldDpi != newDpi)
             {
                 var ratio = (float)newDpi / oldDpi;
                 IsScaling = true;
@@ -2539,6 +2553,8 @@ internal static class Program
                 ResumeLayout(true);
             }
 
+            // Always rebuild the outer bounds from the 96-DPI design: base has
+            // already moved/resized the window to the suggested rectangle.
             ApplyDesignBounds();
             FitToWorkArea();
             UpdateMaximizedPadding();
@@ -2553,8 +2569,22 @@ internal static class Program
         /// <summary>Raised once after the DPI scaling pass, for hand-written layouts.</summary>
         public event EventHandler? LayoutReady;
 
-        /// <summary>Scales a 96-DPI design value to the current monitor.</summary>
-        protected int S(int logical) => Math.Max(1, (int)Math.Round(logical * DeviceDpi / 96.0));
+        /// <summary>
+        /// Scales a 96-DPI design value with the window's real DPI. DeviceDpi is
+        /// a cached WinForms value that can lag a live scale switch; GDI+ paints
+        /// with the HDC's DPI (g.DpiX), which is the same value GetDpiForWindow
+        /// reports. Using it here is what keeps layout and text on one scale.
+        /// </summary>
+        protected int S(int logical) => Math.Max(1, (int)Math.Round(logical * EffectiveDpi / 96.0));
+
+        internal int EffectiveDpi
+        {
+            get
+            {
+                var windowDpi = IsHandleCreated ? UiNative.WindowDpi(Handle) : 0;
+                return windowDpi > 0 ? windowDpi : Math.Max(96, DeviceDpi);
+            }
+        }
 
         private bool _dpiScaled;
 
@@ -2584,7 +2614,7 @@ internal static class Program
             if (_dpiScaled)
                 return;
             _dpiScaled = true;
-            var factor = DeviceDpi / 96f;
+            var factor = EffectiveDpi / 96f;
             if (Math.Abs(factor - 1f) < 0.01f)
                 return;
             IsScaling = true;
@@ -2733,8 +2763,6 @@ internal static class Program
 
         private int CaptionWidthPx => S(CaptionButtonWidth);
 
-        private int CaptionHeightPx => S(CaptionButtonHeight);
-
         /// <summary>
         /// One slot per caption button, flush to the right edge of the window and
         /// filling the strip from top to bottom. The window's DWM corner clips
@@ -2825,6 +2853,16 @@ internal static class Program
         }
 
         private static bool IsResizeEdge(int hit) => hit is >= HtLeft and <= HtBottomRight;
+
+        /// <summary>The cursor a native sizable frame shows for each hit code.</summary>
+        private static Cursor? ResizeCursor(int hit) => hit switch
+        {
+            HtLeft or HtRight => Cursors.SizeWE,
+            HtTop or HtBottom => Cursors.SizeNS,
+            HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
+            HtTopRight or HtBottomLeft => Cursors.SizeNESW,
+            _ => null
+        };
 
         private int _resizeEdge;
         private Rectangle _resizeStart;
@@ -2917,6 +2955,23 @@ internal static class Program
         {
             switch (m.Msg)
             {
+                case WmSetCursor:
+                    // WM_NCHITTEST only decides what a press does; the cursor is
+                    // chosen here. Only claim the border, and leave every other
+                    // cursor (links, text input, caption buttons) to the child.
+                    if (WindowState == FormWindowState.Normal)
+                    {
+                        var cursorHit = HitTestClient(PointToClient(Cursor.Position));
+                        var resizeCursor = ResizeCursor(cursorHit);
+                        if (resizeCursor is not null)
+                        {
+                            Cursor.Current = resizeCursor;
+                            m.Result = (nint)1;
+                            return;
+                        }
+                    }
+                    break;
+
                 case WmNcCalcSize:
                     if (m.WParam != nint.Zero)
                     {
@@ -3800,7 +3855,10 @@ internal static class Program
 
         public static int Scale(int value, Control control)
         {
-            var dpi = Math.Max(96, control.DeviceDpi);
+            // Same rule as AcrylicSettingsForm.S: the HWND's DPI is the one GDI+
+            // paints with. DeviceDpi can be stale during a live switch.
+            var windowDpi = control.IsHandleCreated ? UiNative.WindowDpi(control.Handle) : 0;
+            var dpi = windowDpi > 0 ? windowDpi : Math.Max(96, control.DeviceDpi);
             return Math.Max(1, (int)Math.Round(value * dpi / 96f));
         }
     }
@@ -3914,6 +3972,11 @@ internal static class Program
                 return GetSystemMetricsForDpi(index, (uint)Math.Max(96, dpi));
             return GetSystemMetrics(index);
         }
+
+        [DllImport("user32.dll")]
+        private static extern int GetDpiForWindow(nint hwnd);
+
+        public static int WindowDpi(nint hwnd) => hwnd == nint.Zero ? 0 : GetDpiForWindow(hwnd);
 
         /// <summary>Width of the left/right resize grip, in device pixels.</summary>
         public static int ResizeGripWidth(int dpi) => Math.Max(2,
@@ -5350,92 +5413,6 @@ internal static class Program
         }
     }
 
-    private sealed class UiTitleBar : Control
-    {
-        private bool _closeHover;
-        private bool _showClose = true;
-
-        public string Subtitle { get; set; } = "";
-        public string IconSvg { get; set; } = UiIcons.Settings;
-
-        public bool ShowClose
-        {
-            get => _showClose;
-            set { _showClose = value; Invalidate(); }
-        }
-
-        public UiTitleBar(string title)
-        {
-            Text = title;
-            Height = 46;
-            Dock = DockStyle.Top;
-            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
-                     ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = UiTheme.ControlBack;
-        }
-
-        private Rectangle CloseBounds => new(ClientSize.Width - 47, (ClientSize.Height - 28) / 2, 28, 28);
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            var hover = _showClose && CloseBounds.Contains(e.Location);
-            if (hover != _closeHover) { _closeHover = hover; Invalidate(); }
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            _closeHover = false;
-            Invalidate();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
-            if (!(_showClose && CloseBounds.Contains(e.Location)))
-                UiNative.BeginDrag(this);
-        }
-
-        protected override void OnMouseClick(MouseEventArgs e)
-        {
-            base.OnMouseClick(e);
-            if (_showClose && CloseBounds.Contains(e.Location) && Parent is Form form)
-                form.Close();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            UiTheme.DrawIcon(g, IconSvg, UiTheme.Accent,
-                new Rectangle(20, (ClientSize.Height - 18) / 2, 18, 18), 17);
-            UiTheme.DrawText(g, Text, UiTheme.FontMedium,
-                new Rectangle(48, 4, Math.Max(60, ClientSize.Width - 170), 20),
-                UiTheme.Text, UiTheme.TextFlags | TextFormatFlags.Left);
-            if (!string.IsNullOrEmpty(Subtitle))
-                UiTheme.DrawText(g, Subtitle, UiTheme.FontCaption,
-                    new Rectangle(48, 24, Math.Max(60, ClientSize.Width - 170), 17),
-                    UiTheme.Muted, UiTheme.TextFlags | TextFormatFlags.Left);
-
-            using var line = new Pen(UiTheme.Border);
-            g.DrawLine(line, 14, ClientSize.Height - 1, ClientSize.Width - 14, ClientSize.Height - 1);
-
-            if (!_showClose) return;
-            var close = CloseBounds;
-            if (_closeHover)
-            {
-                using var fill = new SolidBrush(UiTheme.DangerSoft);
-                FillRoundedRectangle(g, fill, close, UiTheme.RadiusControl);
-            }
-            UiTheme.DrawIcon(g, UiIcons.XCrossed, _closeHover ? UiTheme.Danger : UiTheme.Muted, close, 13);
-        }
-    }
-
-
     private sealed class UiMenuEntry
     {
         public string Text { get; init; } = "";
@@ -5455,10 +5432,12 @@ internal static class Program
         private bool _opening = true;
 
         // A borderless popup has no WinForms auto-scaling, so every metric is
-        // converted here instead.
+        // converted here instead. UiTheme.Scale reads the window's real DPI,
+        // which stays in step with GDI+ text even during a live switch.
         private int Px(int design) => UiTheme.Scale(design, this);
         private int ItemPx => Px(ItemHeight);
         private int PaddingPx => Px(PaddingY);
+        private Size DesiredClientSize => new(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
 
         public UiMenuForm(IEnumerable<UiMenuEntry> entries)
         {
@@ -5471,7 +5450,7 @@ internal static class Program
             DoubleBuffered = true;
             ResizeRedraw = true;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
+            ClientSize = DesiredClientSize;
             UiNative.PrepareWindow(this, UiTheme.RadiusControl);
             Shown += (_, _) =>
             {
@@ -5484,25 +5463,32 @@ internal static class Program
         {
             base.OnHandleCreated(e);
             // The handle is created after ShowAtCursor has placed the menu on the
-            // cursor's monitor, so DeviceDpi is now the right one. Recompute the
-            // geometry that was first sized with the primary monitor's DPI.
-            ClientSize = new Size(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
-            Invalidate();
+            // cursor's monitor, so the HWND now reports the right DPI. Recompute
+            // the geometry that was first sized with the primary monitor's DPI.
+            ApplyMenuGeometry();
         }
 
         protected override void OnDpiChanged(DpiChangedEventArgs e)
         {
             base.OnDpiChanged(e);
-            // A menu left open while the system scale changes must resize its
-            // rows and glyphs immediately: all metrics come from Px(), which
-            // reads the new DeviceDpi, so only the cached ClientSize and the
-            // on-screen position need refreshing.
-            ClientSize = new Size(Px(MenuWidth), PaddingPx * 2 + _entries.Count * ItemPx);
+            // WinForms applies the suggested rectangle in base.OnDpiChanged and a
+            // deferred WM_WINDOWPOSCHANGED re-adds the old frame metrics after
+            // this returns. Re-assert the design-derived size on the next paint
+            // as well, so the rows always fill the menu exactly.
+            ApplyMenuGeometry();
+            Invalidate(true);
+        }
+
+        private void ApplyMenuGeometry()
+        {
+            var desired = DesiredClientSize;
+            if (ClientSize != desired)
+                ClientSize = desired;
             var area = Screen.FromControl(this).WorkingArea;
             var x = Math.Clamp(Left, area.Left + Px(8), Math.Max(area.Left + Px(8), area.Right - Width - Px(8)));
             var y = Math.Clamp(Top, area.Top + Px(8), Math.Max(area.Top + Px(8), area.Bottom - Height - Px(8)));
-            Location = new Point(x, y);
-            Invalidate(true);
+            if (Location != new Point(x, y))
+                Location = new Point(x, y);
         }
 
         public void ShowAtCursor()
@@ -5537,6 +5523,16 @@ internal static class Program
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            // Last line of defence: WinForms can resize a borderless Form after
+            // OnHandleCreated/OnDpiChanged via WM_WINDOWPOSCHANGED. Re-assert the
+            // exact content height here so no empty band appears under the last
+            // item. This sets the same design-derived size, not a pixel patch.
+            var desired = DesiredClientSize;
+            if (ClientSize != desired)
+            {
+                ClientSize = desired;
+                return;
+            }
             var g = e.Graphics;
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -5744,17 +5740,8 @@ internal static class Program
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            var svg = _icon switch
-            {
-                UiDialogIcon.Warning => UiIcons.Warning,
-                UiDialogIcon.Error => UiIcons.Warning,
-                UiDialogIcon.Success => UiIcons.CheckCircle,
-                UiDialogIcon.Info => UiIcons.InfoCircle,
-                _ => ""
-            };
             // No second icon in the body: a window carries exactly one, the one
             // in its title bar.
-            _ = svg;
         }
     }
 
@@ -5875,7 +5862,17 @@ internal static class Program
             ? Color.FromArgb(185, 52, 62)
             : Color.FromArgb(255, 128, 136);
 
-        private float DpiScale => Math.Max(1, DeviceDpi) / 96f;
+        // GetDpiForWindow matches the HDC GDI+ paints with; DeviceDpi is a cache
+        // that can still hold the old scale when WM_DPICHANGED arrives.
+        private int CurrentDpi
+        {
+            get
+            {
+                var windowDpi = IsHandleCreated ? UiNative.WindowDpi(Handle) : 0;
+                return windowDpi > 0 ? windowDpi : Math.Max(96, DeviceDpi);
+            }
+        }
+        private float DpiScale => CurrentDpi / 96f;
         private int Px(float logicalPixels) => Math.Max(1, (int)Math.Round(logicalPixels * DpiScale));
 
         public TrayPopupForm(IReadOnlyList<TrayPopupEntry> items)
@@ -5899,12 +5896,16 @@ internal static class Program
 
         private void UpdateDpiLayout()
         {
-            var dpi = Math.Max(1, DeviceDpi);
-            if (_layoutDpi == dpi)
+            var dpi = CurrentDpi;
+            var scale = dpi / 96f;
+            var desired = new Size(Math.Max(1, (int)Math.Round(MenuWidth * scale)), CalculateHeight(_items, scale));
+            // base.OnDpiChanged resizes the window before this runs, so a DPI that
+            // is numerically unchanged can still leave stale geometry behind.
+            // Rebuild whenever the DPI OR the design-derived size differs.
+            if (_layoutDpi == dpi && ClientSize == desired)
                 return;
 
             _layoutDpi = dpi;
-            var scale = dpi / 96f;
             var oldTitleFont = _titleFont;
             var oldRowFont = _rowFont;
             var oldSubtitleFont = _subtitleFont;
@@ -5916,7 +5917,7 @@ internal static class Program
             oldRowFont?.Dispose();
             oldSubtitleFont?.Dispose();
 
-            ClientSize = new Size(Math.Max(1, (int)Math.Round(MenuWidth * scale)), CalculateHeight(_items, scale));
+            ClientSize = desired;
             _itemBounds.Clear();
             _itemBounds.AddRange(CalculateBounds(_items, scale, ClientSize.Width));
 
@@ -6197,6 +6198,10 @@ internal static class Program
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            // As with the menu, WinForms can restore frame metrics after the
+            // handle was created. Re-derive the size from the design values so
+            // a scale switch never leaves dead space at the bottom.
+            UpdateDpiLayout();
             var g = e.Graphics;
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
