@@ -2288,7 +2288,6 @@ internal static class Program
         private const int CaptionIconGap = 7;
 
         private System.Windows.Forms.Timer? _blurTimer;
-        private readonly IMessageFilter _resizeFilter;
         private Padding _windowInset = Padding.Empty;
         private int _titleHover = -1;
 
@@ -2324,12 +2323,6 @@ internal static class Program
             Font = UiTheme.Font;
 
             UiNative.PrepareCaptionWindow(this);
-
-            // Edge resizing is handled by a message filter instead of overlay
-            // controls: a child HWND along the border would mask the acrylic
-            // and the caption hover fill, leaving a visible ring.
-            _resizeFilter = new EdgeResizeMessageFilter(this);
-            Application.AddMessageFilter(_resizeFilter);
 
             _blurTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _blurTimer.Tick += (_, _) =>
@@ -2387,7 +2380,6 @@ internal static class Program
             if (disposing)
             {
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
-                Application.RemoveMessageFilter(_resizeFilter);
                 _blurTimer?.Dispose();
             }
             base.Dispose(disposing);
@@ -2410,6 +2402,9 @@ internal static class Program
             // Hand-laid-out pages get one final pass with device metrics, after
             // the tree has been scaled and nothing will scale it again.
             LayoutReady?.Invoke(this, EventArgs.Empty);
+            // Strips go on last so they stay above the docked pages/footer in
+            // z-order; otherwise the footer steals bottom/corner presses.
+            AddEdgeResizeStrips();
             _lastDpi = DeviceDpi;
         }
 
@@ -2438,6 +2433,7 @@ internal static class Program
             UpdateMaximizedPadding();
             OnDpiScaled();
             LayoutReady?.Invoke(this, EventArgs.Empty);
+            LayoutEdgeResizeStrips();
             UiNative.ApplyBlur(Handle);
             Invalidate(true);
         }
@@ -2528,6 +2524,7 @@ internal static class Program
         {
             base.OnResize(e);
             UpdateMaximizedPadding();
+            LayoutEdgeResizeStrips();
             Invalidate(new Rectangle(0, 0, ClientSize.Width, TitleBottom));
         }
 
@@ -2710,111 +2707,135 @@ internal static class Program
         }
 
         /// <summary>
-        /// Edge hit test for a screen position, used by the message filter when
-        /// a docked child control would otherwise receive the mouse message.
-        /// Caption buttons keep their own hits so they stay clickable.
+        /// Invisible bands pinned to the real outer edges of the client area.
+        /// The docked pages cover the interior, so edge mouse presses never
+        /// reach the form; these bands receive them instead. They are anchored
+        /// (not docked) because docking would place them inside Form.Padding,
+        /// i.e. below the title bar and above the footer, not on the window
+        /// border. No BackColor is assigned: painting is suppressed entirely,
+        /// which keeps the acrylic visible and avoids WinForms' transparent
+        /// background exception.
         /// </summary>
-        private int EdgeAtScreen(Point screen)
-        {
-            if (WindowState != FormWindowState.Normal || !Visible)
-                return 0;
-
-            var point = PointToClient(screen);
-            if (point.X < 0 || point.Y < 0 || point.X >= ClientSize.Width || point.Y >= ClientSize.Height)
-                return 0;
-            if (point.Y >= TitleTop && point.Y < TitleBottom &&
-                point.X >= ClientSize.Width - _windowInset.Right - CaptionStripWidth)
-                return 0;
-
-            var band = Math.Max(4, S(6));
-            var left = point.X <= band;
-            var right = point.X >= ClientSize.Width - _windowInset.Right - band;
-            var top = point.Y <= _windowInset.Top + band;
-            var bottom = point.Y >= ClientSize.Height - _windowInset.Bottom - band;
-
-            if (left && top) return HtTopLeft;
-            if (right && top) return HtTopRight;
-            if (left && bottom) return HtBottomLeft;
-            if (right && bottom) return HtBottomRight;
-            if (left) return HtLeft;
-            if (right) return HtRight;
-            if (top) return HtTop;
-            if (bottom) return HtBottom;
-            return 0;
-        }
-
-        private static Cursor ResizeCursor(int edge) => edge switch
-        {
-            HtLeft or HtRight => Cursors.SizeWE,
-            HtTop or HtBottom => Cursors.SizeNS,
-            HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
-            HtTopRight or HtBottomLeft => Cursors.SizeNESW,
-            _ => Cursors.Default
-        };
-
-        private bool ContainsWindow(nint hwnd)
-        {
-            var control = Control.FromHandle(hwnd);
-            while (control is not null)
-            {
-                if (ReferenceEquals(control, this))
-                    return true;
-                control = control.Parent;
-            }
-            return false;
-        }
-
-        /// <summary>
-        /// Receives edge mouse messages before child controls consume them.
-        /// No window or painting is added, so the acrylic reaches every edge.
-        /// </summary>
-        private sealed class EdgeResizeMessageFilter : IMessageFilter
+        private sealed class EdgeResizeStrip : Control
         {
             private readonly AcrylicSettingsForm _form;
+            private readonly int _edge;
 
-            public EdgeResizeMessageFilter(AcrylicSettingsForm form) => _form = form;
-
-            public bool PreFilterMessage(ref Message m)
+            public EdgeResizeStrip(AcrylicSettingsForm form, int edge)
             {
-                if (_form.IsDisposed || !_form.Visible || !_form.ContainsWindow(m.HWnd))
-                    return false;
-
-                switch (m.Msg)
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                         ControlStyles.SupportsTransparentBackColor, true);
+                _form = form;
+                _edge = edge;
+                Anchor = edge switch
                 {
-                    case WmMouseMove:
-                    case WmNcMouseMove:
-                        if (_form.IsEdgeResizing)
-                        {
-                            _form.UpdateResize();
-                            return true;
-                        }
-                        var overEdge = _form.EdgeAtScreen(Cursor.Position);
-                        if (overEdge != 0)
-                            Cursor.Current = ResizeCursor(overEdge);
-                        return false;
-
-                    case WmLButtonDown:
-                    case WmNcLButtonDown:
-                        if (_form.IsEdgeResizing)
-                            return true;
-                        var pressedEdge = _form.EdgeAtScreen(Cursor.Position);
-                        if (pressedEdge == 0)
-                            return false;
-                        _form.BeginEdgeResize(pressedEdge);
-                        m.Result = nint.Zero;
-                        return true;
-
-                    case WmLButtonUp:
-                    case WmNcLButtonUp:
-                        if (!_form.IsEdgeResizing)
-                            return false;
-                        _form.StopEdgeResize();
-                        Cursor.Current = Cursors.Default;
-                        m.Result = nint.Zero;
-                        return true;
-                }
-                return false;
+                    HtLeft or HtTopLeft or HtBottomLeft => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left,
+                    HtRight or HtTopRight or HtBottomRight => AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right,
+                    HtTop => AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    _ => AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+                };
             }
+
+            /// <summary>Positions the band on the true window edge, after scaling.</summary>
+            public void Place(int width, int height, int band)
+            {
+                switch (_edge)
+                {
+                    case HtLeft: SetBounds(0, band, band, Math.Max(1, height - 2 * band)); break;
+                    case HtRight: SetBounds(width - band, band, band, Math.Max(1, height - 2 * band)); break;
+                    case HtTop: SetBounds(band, 0, Math.Max(1, width - 2 * band), band); break;
+                    case HtBottom: SetBounds(band, height - band, Math.Max(1, width - 2 * band), band); break;
+                    case HtTopLeft: SetBounds(0, 0, band, band); break;
+                    case HtTopRight: SetBounds(width - band, 0, band, band); break;
+                    case HtBottomLeft: SetBounds(0, height - band, band, band); break;
+                    default: SetBounds(width - band, height - band, band, band); break;
+                }
+            }
+
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                // The strip is part of the window surface, not a hole in it.
+                // The black DWM colour key turns into the same live acrylic as
+                // the rest of the form; painting nothing left a visible ring.
+                e.Graphics.Clear(UiTheme.ControlBack);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                _form.PaintCaptionHoverIn(e.Graphics, Bounds);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left)
+                    return;
+                _form.BeginEdgeResize(_edge);
+                Capture = true;
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (!_form.IsEdgeResizing)
+                {
+                    Cursor.Current = _edge switch
+                    {
+                        HtLeft or HtRight => Cursors.SizeWE,
+                        HtTop or HtBottom => Cursors.SizeNS,
+                        HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
+                        HtTopRight or HtBottomLeft => Cursors.SizeNESW,
+                        _ => Cursors.Default
+                    };
+                    return;
+                }
+                _form.TickEdgeResize();
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                if (!_form.IsEdgeResizing)
+                    return;
+                _form.StopEdgeResize();
+                Cursor.Current = Cursors.Default;
+                if (Capture) Capture = false;
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (!_form.IsEdgeResizing)
+                    Cursor.Current = Cursors.Default;
+            }
+        }
+
+        private static readonly int[] ResizeEdges =
+        {
+            HtTop, HtBottom, HtLeft, HtRight,
+            HtTopLeft, HtTopRight, HtBottomLeft, HtBottomRight
+        };
+
+        private void AddEdgeResizeStrips()
+        {
+            // Controls.Add puts a child at the BOTTOM of the z-order, so each
+            // strip must be raised above the docked pages. Edges first,
+            // corners last: corners end up topmost and win the corner squares.
+            foreach (var edge in ResizeEdges)
+            {
+                var strip = new EdgeResizeStrip(this, edge);
+                Controls.Add(strip);
+                strip.BringToFront();
+            }
+            LayoutEdgeResizeStrips();
+        }
+
+        private void LayoutEdgeResizeStrips()
+        {
+            var band = Math.Max(4, UiTheme.Scale(6, this));
+            foreach (Control control in Controls)
+                if (control is EdgeResizeStrip strip)
+                    strip.Place(ClientSize.Width, ClientSize.Height, band);
         }
 
         private void UpdateResize()
@@ -3018,6 +3039,31 @@ internal static class Program
             }
 
             base.WndProc(ref m);
+        }
+
+        /// <summary>
+        /// Repaints the hovered caption button over an edge resize strip. The
+        /// strip sits above the form, so the form's own hover fill would
+        /// otherwise be hidden in the last few pixels along the edge.
+        /// </summary>
+        internal void PaintCaptionHoverIn(Graphics g, Rectangle stripBounds)
+        {
+            if (_titleHover < 0)
+                return;
+            for (var slot = 0; slot < CaptionSlotCount; slot++)
+            {
+                var kind = CaptionKindForSlot(slot);
+                if (kind != _titleHover)
+                    continue;
+                var overlap = Rectangle.Intersect(CaptionSlotBounds(slot), stripBounds);
+                if (overlap.IsEmpty)
+                    continue;
+                var color = kind == 2 ? Color.FromArgb(196, 43, 28) : UiTheme.CaptionHover;
+                using var brush = new SolidBrush(color);
+                g.FillRectangle(brush, new Rectangle(
+                    overlap.X - stripBounds.X, overlap.Y - stripBounds.Y,
+                    overlap.Width, overlap.Height));
+            }
         }
 
         internal void DrawTitleBar(Graphics g)
